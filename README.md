@@ -137,6 +137,7 @@ docker build -t pptquiz-mcp:latest .
 
 | 工具 | 作用 |
 |---|---|
+| `usage_guide` | **第一步调用**：返回可调要求与 MCP 固定能力的勾选表、默认值和推荐流程 |
 | `health` | 检查 provider、密钥、FFmpeg 状态 |
 | `describe_paths` | 返回宿主/容器路径映射规则，agent 据此决定怎么传文件、去哪打开产物 |
 | `parse_ppt_from_path` | 解析本地 `.pptx`（stdio 模式推荐），可传容器路径或宿主绝对路径 |
@@ -151,7 +152,47 @@ docker build -t pptquiz-mcp:latest .
 | `get_quiz` | 返回考核题 |
 | `get_artifact` | 定位 zip / html / quiz / mp4 等产物 |
 
-**所有 13 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
+**所有 14 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
+
+### 默认 Prompt 与勾选表（第一步读这里）
+
+不用每次手写长 prompt。先调用 `usage_guide(scope)`，它会返回两张勾选表；agent 直接渲染给用户勾选，未勾选项用默认值：
+
+```text
+可调要求（可勾选）
+- [x] 会话隔离 ID（必填）        scope
+- [ ] 演讲标题                  start_generation.title
+- [ ] 分析重点                  focus
+- [ ] 故事数量                  stories 长度（建议 4-6，上限 12）
+- [x] 生成考核题                quiz_enabled
+- [x] 题目数量（默认 6）         quiz_count
+- [x] 题型 mixed                quiz_type
+- [ ] 画面比例 16:9             aspect（9:16 / 1:1）
+- [ ] 校验失败自动回退默认 LLM   on_invalid=fallback（会产生费用，默认 reject）
+- [x] 重试幂等键                idempotency_key
+- [ ] 记录本次分析模型名         analysis_model
+
+MCP 固定提供（已勾选，不可改）
+- [x] PPT 逐页文本解析
+- [x] 结构化契约校验（v1）
+- [x] 出图、TTS 与视频合成
+- [x] HTML 与 zip 打包
+- [x] 任务状态机与日志
+- [x] scope 隔离与路径白名单
+- [x] 幂等与内容指纹
+- [x] 免费串行 / 付费并行调度
+- [x] 产物持久化与历史找回
+```
+
+同一份清单通过三种方式暴露，宿主支持哪种就用哪种：
+
+| 入口 | 形态 | 适用 |
+|---|---|---|
+| `usage_guide(scope)` 工具 | 结构化 JSON | 所有宿主，包括 WorkBuddy |
+| `ppt_quiz_workflow` prompt | 标准 MCP prompt | 宿主支持 prompts 时可直接取用 |
+| `pptquiz://usage` resource | 机器可读 JSON | 宿主支持 resources 时按需读取 |
+
+清单由 `pptquiz/usage.py` 单一维护，默认值和数量上限直接读 `config` / `contract`，不会与真实工具签名脱节。agent 把用户勾选的 id 按表中 `param` 字段映射到工具参数即可。
 
 典型调用顺序（旧路径，MCP 自己做分析）：
 

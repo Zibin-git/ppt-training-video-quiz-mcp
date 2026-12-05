@@ -13,11 +13,13 @@ from typing import Any, Callable, Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from . import service
+from . import service, usage
 
 mcp = FastMCP(
     "ppt-training-video-quiz-mcp",
     instructions=(
+        "第一步先调用 usage_guide(scope) 拿到可调/固定能力勾选表，展示给用户勾选；"
+        "未勾选项用默认值。宿主支持时也可读取 ppt_quiz_workflow prompt 或 pptquiz://usage resource。"
         "把 PPT 转成带考核题的演讲视频。工具直接调用本地服务层，不依赖 HTTP 服务。"
         "每个工具统一返回 {ok, data, error}；error 含 code/message/retryable。"
         "生成是异步任务：先 start_generation 拿到 task_id，再用 get_task_status 或 "
@@ -67,6 +69,25 @@ def main():
     """Run the MCP server over stdio (for WorkBuddy / Claude Desktop)."""
     service.ensure_worker()
     mcp.run(transport="stdio")
+
+
+@mcp.tool()
+@envelope
+def usage_guide(scope: Optional[str] = None) -> dict[str, Any]:
+    """第一步调用：返回可调要求与 MCP 固定能力的勾选表、默认值和推荐流程。"""
+    return usage.guide(scope=scope)
+
+
+@mcp.prompt()
+def ppt_quiz_workflow() -> str:
+    """标准使用 prompt：可调项勾选表、MCP 固定项与执行顺序，供宿主直接取用。"""
+    return usage.prompt_text()
+
+
+@mcp.resource("pptquiz://usage")
+def usage_manifest() -> str:
+    """机器可读能力清单：可调项、固定项、当前默认值与推荐流程。"""
+    return usage.resource_json()
 
 
 @mcp.tool()

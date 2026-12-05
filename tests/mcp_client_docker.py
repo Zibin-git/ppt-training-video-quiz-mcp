@@ -46,6 +46,23 @@ async def main():
             tools = await session.list_tools()
             names = [t.name for t in tools.tools]
             print("tools (%d): %s" % (len(names), ", ".join(sorted(names))))
+            if "usage_guide" not in names:
+                raise SystemExit("usage_guide tool missing")
+
+            usage_result = await session.call_tool("usage_guide", {"scope": SCOPE})
+            udata = json.loads(usage_result.content[0].text)
+            checklist = udata.get("data", {}).get("checklist", {})
+            print("usage checklist:", len(checklist.get("adjustable", [])),
+                  "adjustable /", len(checklist.get("fixed", [])), "fixed")
+            if not udata.get("ok") or not checklist.get("adjustable"):
+                raise SystemExit("usage_guide failed")
+            prompts = await session.list_prompts()
+            pnames = [p.name for p in prompts.prompts]
+            resources = await session.list_resources()
+            uris = [str(r.uri) for r in resources.resources]
+            print("prompts:", pnames, "resources:", uris)
+            if "ppt_quiz_workflow" not in pnames or "pptquiz://usage" not in uris:
+                raise SystemExit("standard prompt/resource missing")
 
             health = await session.call_tool("health", {"scope": SCOPE})
             payload = json.loads(health.content[0].text)

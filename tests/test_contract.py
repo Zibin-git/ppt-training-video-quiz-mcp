@@ -8,6 +8,7 @@ from pptquiz import service
 from pptquiz.mcp_server import mcp, start_generation
 
 EXPECTED_TOOLS = {
+    "usage_guide",
     "health",
     "describe_paths",
     "parse_ppt_from_path",
