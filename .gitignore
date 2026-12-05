@@ -8,6 +8,7 @@ __pycache__/
 .env.local
 tasks/
 storage/
+.docker-storage/
 .local-tools/
 tools/ffmpeg/
 *.log

@@ -56,12 +56,49 @@ setx PPTVS_ALLOWED_PATHS "D:/ppt;D:/shared"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-## 接入 WorkBuddy
+## Docker 方式（推荐，WorkBuddy 当前使用）
 
-编辑 `C:\Users\hezb\.workbuddy\mcp.json`，在 `mcpServers` 下加入：
+镜像已按 stdio 模式构建，MCP 协议走 stdin/stdout，不监听端口：
+
+```powershell
+docker build -t pptquiz-mcp:latest .
+```
+
+`C:\Users\hezb\.workbuddy\mcp.json` 的配置：
 
 ```json
 "pptquiz": {
+  "type": "stdio",
+  "command": "docker",
+  "args": [
+    "run", "-i", "--rm",
+    "--env-file", "C:/Users/hezb/.workbuddy/secrets/pptvs.env",
+    "-v", "D:/Users/Hezb/WorkBuddy/ppt-mcp-share:/ppt:ro",
+    "-v", "D:/Users/Hezb/WorkBuddy/ppt-mcp-share/storage:/app/storage",
+    "pptquiz-mcp:latest"
+  ]
+}
+```
+
+要点：
+- **必须 `-i`**，否则 stdio 会话会立刻断开。
+- **密钥用 `--env-file`**，文件在仓库外（含 `ZHIPU_API_KEY=...`），不进镜像、不进 Git。`-e ZHIPU_API_KEY` 在 MCP 客户端拉起子进程时不会继承宿主环境变量，因此不可用。
+- **路径映射**：宿主 `D:\Users\Hezb\WorkBuddy\ppt-mcp-share` 挂到容器 `/ppt`（只读）。调用 `parse_ppt_from_path` 时传**容器内路径**，例如把 PPT 放到共享目录后传 `/ppt/xxx.pptx`。容器的 `/app/storage` 挂到宿主 `ppt-mcp-share/storage`，任务与产物会落在宿主目录，容器 `--rm` 后不丢失。
+- 修改 `mcp.json` 后需要在 WorkBuddy 连接器界面重新 Trust，或重启 WorkBuddy 才会加载新配置。
+
+容器化自检（真实 MCP stdio 客户端经 `docker run -i`）：
+
+```powershell
+.\.venv\Scripts\python.exe tests\mcp_client_docker.py
+```
+
+## 原生 Python 方式（备用）
+
+编辑 `C:\Users\hezb\.workbuddy\mcp.json`：
+
+```json
+"pptquiz": {
+  "type": "stdio",
   "command": "D:/Users/Hezb/WorkBuddy/ppt-training-video-quiz-mcp/.venv/Scripts/python.exe",
   "args": ["-m", "pptquiz.mcp_server"]
 }
