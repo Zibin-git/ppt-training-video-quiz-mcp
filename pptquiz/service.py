@@ -65,29 +65,51 @@ def uploads_dir(scope=None) -> Path:
     return config.scope_dir(config.UPLOADS, scope)
 
 
+def recover_stale_tasks(now=None, threshold=None, scope=None):
+    """Mark only genuinely orphaned tasks as interrupted.
+
+    Multiple MCP client sessions can start separate server processes against
+    the same host directories. A newly started process must not clobber a task
+    that another process is actively running, so recent tasks are left alone.
+    """
+    now = time.time() if now is None else float(now)
+    threshold = config.stale_task_seconds() if threshold is None else float(threshold)
+    recover_scope = scope if scope is not None else os.environ.get(
+        "PPTVS_RECOVER_SCOPE", ""
+    ).strip()
+    interrupted = []
+    for path in config.TASKS_DIR.rglob("*.json"):
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if recover_scope and config.scope_of_meta(meta) != recover_scope:
+            continue
+        if meta.get("state") not in ("queued", "running"):
+            continue
+        stamp = float(meta.get("updated_at") or meta.get("created_at") or 0)
+        if now - stamp < threshold:
+            continue
+        meta["state"] = "interrupted"
+        meta["stage"] = "已中断（服务重启）"
+        save_meta(meta)
+        task_scope = config.scope_of_meta(meta)
+        write_log(
+            meta.get("id", path.stem),
+            "任务因服务重启被标记为中断",
+            scope=task_scope,
+        )
+        interrupted.append(meta.get("id", path.stem))
+    return interrupted
+
+
 def ensure_worker():
     """Recover stale tasks and start the tier-aware worker pool exactly once."""
     global _WORKER_STARTED
     with _WORKER_LOCK:
         if _WORKER_STARTED:
             return
-        recover_scope = os.environ.get("PPTVS_RECOVER_SCOPE", "").strip()
-        for path in config.TASKS_DIR.rglob("*.json"):
-            try:
-                meta = json.loads(path.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if recover_scope and config.scope_of_meta(meta) != recover_scope:
-                continue
-            if meta.get("state") in ("queued", "running"):
-                meta["state"] = "interrupted"
-                meta["stage"] = "已中断（服务重启）"
-                save_meta(meta)
-                write_log(
-                    meta.get("id", path.stem),
-                    "任务因服务重启被标记为中断",
-                    scope=config.scope_of_meta(meta),
-                )
+        recover_stale_tasks()
         scheduler.start_workers(_worker_loop, TASK_QUEUE)
         _WORKER_STARTED = True
 

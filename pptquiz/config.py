@@ -149,6 +149,16 @@ def task_gap_seconds() -> float:
     return min_call_interval() if llm_tier() == "free" else 0.0
 
 
+def stale_task_seconds() -> float:
+    """Age after which a running/queued task is considered orphaned.
+
+    Several MCP client sessions may start separate server processes against the
+    same host directories. A freshly started process must not mark a task that
+    another process is actively working on as interrupted.
+    """
+    return max(60.0, min(86400.0, env_float("PPTVS_STALE_TASK_SECONDS", 900)))
+
+
 def get_key():
     """Return the Zhipu API key from env/.env, with a Windows registry fallback."""
     key = os.environ.get("ZHIPU_API_KEY", "").strip()

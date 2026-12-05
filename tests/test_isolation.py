@@ -2,6 +2,7 @@
 """Scope isolation and tier-aware scheduling tests."""
 import json
 import os
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -109,6 +110,36 @@ class ScopeIsolationTest(unittest.TestCase):
         result = tool_list_tasks(scope="../../etc")
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "INVALID_ARGUMENT")
+
+    def test_recent_running_task_is_not_clobbered(self):
+        task_id = str(uuid.uuid4())
+        meta = {
+            "id": task_id,
+            "scope": self.scope_a,
+            "state": "running",
+            "stage": "生成中",
+            "updated_at": time.time(),
+            "created_at": time.time(),
+        }
+        service.save_meta(meta)
+        now = time.time()
+        self.assertEqual(
+            service.recover_stale_tasks(now=now, threshold=900, scope=self.scope_a),
+            [],
+        )
+        self.assertEqual(service.load_meta(task_id, self.scope_a)["state"], "running")
+
+        meta["updated_at"] = now - 1000
+        service.meta_path(task_id, self.scope_a).write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        )
+        self.assertEqual(
+            service.recover_stale_tasks(now=now, threshold=900, scope=self.scope_a),
+            [task_id],
+        )
+        self.assertEqual(
+            service.load_meta(task_id, self.scope_a)["state"], "interrupted"
+        )
 
 
 class TierSchedulingTest(unittest.TestCase):

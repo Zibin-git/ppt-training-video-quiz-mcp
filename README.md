@@ -45,7 +45,7 @@ MCP stdio 协议本身不带用户身份，所以**调用方必须显式传 `sco
 
 免费档用全局单 worker + 文件锁保证即使启动了多个 server 进程也不会重叠调用；付费档取消强制间隔并开多 worker，但单个 scope 仍有配额，避免一个用户占满所有槽位。`health` 会返回 `tier`、`global_parallel`、`tenant_parallel`、`min_call_interval` 和 `scheduler.active_by_scope`，可用来核对当前策略。
 
-如果多个进程共用同一组宿主挂载目录，重启恢复默认会扫描全部 scope；可设 `PPTVS_RECOVER_SCOPE=alice` 让每个进程只恢复自己负责的 scope，避免把别的进程排队中的任务误标为中断。
+如果多个进程共用同一组宿主挂载目录，重启恢复默认会扫描全部 scope；可设 `PPTVS_RECOVER_SCOPE=alice` 让每个进程只恢复自己负责的 scope。此外只有 `updated_at` 超过 `PPTVS_STALE_TASK_SECONDS`（默认 900 秒）的 queued/running 任务才会被标为中断，刚启动的另一个进程不会把正在跑的任务误杀。
 
 ## 本地安装（PowerShell）
 
