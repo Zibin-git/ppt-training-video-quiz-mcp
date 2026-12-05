@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+"""MCP server for PPT Training Video + Assessment (service-layer edition).
+
+Every tool returns a uniform envelope:
+    {"ok": true,  "data": <payload>, "error": null}
+    {"ok": false, "data": null, "error": {"code", "message", "retryable"}}
+
+``retryable=false`` means the agent must change arguments (or configure a key)
+before calling again; ``true`` means an identical call may succeed later.
+"""
+import functools
+from typing import Any, Callable, Optional
+
+from mcp.server.fastmcp import FastMCP
+
+from . import service
+
+mcp = FastMCP(
+    "ppt-training-video-quiz-mcp",
+    instructions=(
+        "把 PPT 转成带考核题的演讲视频。工具直接调用本地服务层，不依赖 HTTP 服务。"
+        "每个工具统一返回 {ok, data, error}；error 含 code/message/retryable。"
+        "生成是异步任务：先 start_generation 拿到 task_id，再用 get_task_status 或 "
+        "wait_for_task 查看进度；最终产物用 get_artifact 获取。"
+        "对同一批内容重试用相同 idempotency_key，避免重复计费。"
+    ),
+)
+
+
+def envelope(func: Callable) -> Callable:
+    """Wrap a tool so all outcomes share one response shape."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return {"ok": True, "data": func(*args, **kwargs), "error": None}
+        except service.ToolError as exc:
+            return {
+                "ok": False,
+                "data": None,
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                },
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "data": None,
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "%s: %s" % (type(exc).__name__, str(exc)[:300]),
+                    "retryable": False,
+                },
+            }
+    return wrapper
+
+
+def main():
+    """Run the MCP server over stdio (for WorkBuddy / Claude Desktop)."""
+    service.ensure_worker()
+    mcp.run(transport="stdio")
+
+
+@mcp.tool()
+@envelope
+def health() -> dict[str, Any]:
+    """检查服务健康状态、密钥是否就绪、provider 和 ffmpeg 是否可用。"""
+    return service.health()
+
+
+@mcp.tool()
+@envelope
+def parse_ppt_from_path(path: str) -> dict[str, Any]:
+    """解析允许目录内的本机 .pptx 文件，返回 upload_id 和逐页文本。仅用于本地 stdio 模式。"""
+    return service.parse_ppt_path(path)
+
+
+@mcp.tool()
+@envelope
+def parse_ppt_base64(name: str, data: str) -> dict[str, Any]:
+    """解析 base64 编码的 .pptx 内容（可带 data URL 前缀），返回 upload_id 和逐页文本。"""
+    return service.parse_ppt_base64(name, data)
+
+
+@mcp.tool()
+@envelope
+def analyze_slides(
+    upload_id: Optional[str] = None,
+    slides: Optional[list[dict[str, Any]]] = None,
+    focus: str = "",
+) -> dict[str, Any]:
+    """把幻灯片分析成 key_points 与故事链；可传 upload_id 或直接传 slides。"""
+    return service.analyze(upload_id=upload_id, slides=slides, focus=focus)
+
+
+@mcp.tool()
+@envelope
+def start_generation(
+    stories: list[dict[str, Any]],
+    analysis: Optional[dict[str, Any]] = None,
+    title: str = "PPT 视频演讲",
+    aspect: str = "16:9",
+    slide_count: int = 0,
+    quiz_enabled: bool = True,
+    quiz_count: int = 6,
+    quiz_type: str = "mixed",
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """提交生成任务并立即返回 task_id；后台串行执行。传 idempotency_key 可安全重试去重。"""
+    return service.start_generation(
+        stories=stories,
+        analysis=analysis,
+        title=title,
+        aspect=aspect,
+        slide_count=slide_count,
+        quiz_enabled=quiz_enabled,
+        quiz_count=quiz_count,
+        quiz_type=quiz_type,
+        idempotency_key=idempotency_key,
+    )
+
+
+@mcp.tool()
+@envelope
+def get_task_status(task_id: str) -> dict[str, Any]:
+    """查询任务状态、阶段、进度、日志尾部、视频列表和考核题。"""
+    return service.get_status(task_id)
+
+
+@mcp.tool()
+@envelope
+def list_tasks() -> dict[str, Any]:
+    """列出所有任务，按创建时间倒序。"""
+    return service.list_tasks()
+
+
+@mcp.tool()
+@envelope
+def wait_for_task(
+    task_id: str,
+    timeout: float = 120.0,
+    interval: float = 2.0,
+) -> dict[str, Any]:
+    """等待任务进入终态（done/failed/interrupted）或超时；timeout 上限 300 秒。"""
+    return service.wait_for_task(task_id, timeout=timeout, interval=interval)
+
+
+@mcp.tool()
+@envelope
+def get_quiz(task_id: str) -> dict[str, Any]:
+    """返回生成的考核题（题目、选项、答案、解析）。"""
+    return service.get_quiz(task_id)
+
+
+@mcp.tool()
+@envelope
+def get_artifact(
+    task_id: str,
+    kind: str = "zip",
+    as_base64: bool = False,
+) -> dict[str, Any]:
+    """定位产物。kind: zip|html|quiz|meta|log|mp4|mp4:1；as_base64 仅适合小文件。"""
+    return service.get_artifact(task_id, kind=kind, as_base64=as_base64)
+
+
+if __name__ == "__main__":
+    main()

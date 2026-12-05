@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.env
+.env.local
+tasks/
+storage/
+.local-tools/
+tools/ffmpeg/
+*.log
+.DS_Store
+Thumbs.db
