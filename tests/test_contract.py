@@ -8,6 +8,7 @@ from pptquiz.mcp_server import mcp, start_generation
 
 EXPECTED_TOOLS = {
     "health",
+    "describe_paths",
     "parse_ppt_from_path",
     "parse_ppt_base64",
     "analyze_slides",

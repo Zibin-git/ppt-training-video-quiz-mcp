@@ -83,8 +83,10 @@ docker build -t pptquiz-mcp:latest .
 要点：
 - **必须 `-i`**，否则 stdio 会话会立刻断开。
 - **密钥用 `--env-file`**，文件在仓库外（含 `ZHIPU_API_KEY=...`），不进镜像、不进 Git。`-e ZHIPU_API_KEY` 在 MCP 客户端拉起子进程时不会继承宿主环境变量，因此不可用。
-- **路径映射**：宿主 `D:\Users\Hezb\WorkBuddy\ppt-mcp-share` 挂到容器 `/ppt`（只读）。调用 `parse_ppt_from_path` 时传**容器内路径**，例如把 PPT 放到共享目录后传 `/ppt/xxx.pptx`。容器的 `/app/storage` 挂到宿主 `ppt-mcp-share/storage`，任务与产物会落在宿主目录，容器 `--rm` 后不丢失。
-- 修改 `mcp.json` 后需要在 WorkBuddy 连接器界面重新 Trust，或重启 WorkBuddy 才会加载新配置。
+- **路径映射**：宿主 `D:\Users\Hezb\WorkBuddy\ppt-mcp-share` 挂到容器 `/ppt`（只读）。调用 `parse_ppt_from_path` 既可传容器路径 `/ppt/xxx.pptx`，也可直接传**宿主绝对路径**（如 `D:/Users/Hezb/WorkBuddy/ppt-mcp-share/xxx.pptx`），服务端通过 `PPTVS_HOST_SHARE` 自动映射。容器的 `/app/storage` 挂到宿主 `ppt-mcp-share/storage`，任务与产物落在宿主目录，容器 `--rm` 后不丢失。
+- **产物演示/下载**：`get_artifact` 返回里同时给出 `path`（容器路径）和 `host_path`（Windows 可打开路径）。用 `host_path` 在 WorkBuddy 中预览或下载 HTML / zip / mp4。
+- 先调用 `describe_paths` 可让 agent 自己拿到当前是 docker 还是 native 模式、共享目录和映射规则。
+- 修改 `mcp.json` 后需要在 WorkBuddy 连接器界面重新 Trust，或重启 WorkBuddy 才会加载新配置。注意：不重启时当前会话仍是旧进程。
 
 容器化自检（真实 MCP stdio 客户端经 `docker run -i`）：
 
@@ -111,7 +113,8 @@ docker build -t pptquiz-mcp:latest .
 | 工具 | 作用 |
 |---|---|
 | `health` | 检查 provider、密钥、FFmpeg 状态 |
-| `parse_ppt_from_path` | 解析本地 `.pptx`（stdio 模式推荐） |
+| `describe_paths` | 返回宿主/容器路径映射规则，agent 据此决定怎么传文件、去哪打开产物 |
+| `parse_ppt_from_path` | 解析本地 `.pptx`（stdio 模式推荐），可传容器路径或宿主绝对路径 |
 | `parse_ppt_base64` | 解析 base64 上传的 `.pptx` |
 | `analyze_slides` | 生成 key_points 和故事链 |
 | `start_generation` | 提交异步生成任务，返回 `task_id` |

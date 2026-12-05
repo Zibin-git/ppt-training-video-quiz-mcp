@@ -26,6 +26,8 @@ async def main():
         args=[
             "run", "-i", "--rm",
             "--env-file", "C:/Users/hezb/.workbuddy/secrets/pptvs.env",
+            "-e", "PPTVS_HOST_SHARE=%s" % ROOT.joinpath("..", "ppt-mcp-share").resolve().as_posix(),
+            "-e", "PPTVS_HOST_STORAGE=%s" % ROOT.joinpath("..", "ppt-mcp-share", "storage").resolve().as_posix(),
             "-v", "%s:/ppt:ro" % PPT_DIR.as_posix(),
             "-v", "%s:/app/storage" % STORAGE_DIR.as_posix(),
             IMAGE,
@@ -45,12 +47,27 @@ async def main():
             if not payload.get("ok"):
                 raise SystemExit("health failed")
 
+            paths = await session.call_tool("describe_paths", {})
+            pdata = json.loads(paths.content[0].text)
+            print("paths:", json.dumps(pdata, ensure_ascii=False))
+            if pdata.get("data", {}).get("mode") != "docker":
+                raise SystemExit("describe_paths did not report docker mode")
+
             sample = "/ppt/sample_presentation.pptx"
             parsed = await session.call_tool("parse_ppt_from_path", {"path": sample})
             result = json.loads(parsed.content[0].text)
             print("parse:", json.dumps(result, ensure_ascii=False)[:500])
             if not result.get("ok"):
                 raise SystemExit("parse failed inside container")
+
+            host_ppt = ROOT.joinpath("..", "ppt-mcp-share", "sample_presentation.pptx").resolve()
+            host_parsed = await session.call_tool(
+                "parse_ppt_from_path", {"path": host_ppt.as_posix()}
+            )
+            host_result = json.loads(host_parsed.content[0].text)
+            print("host-path parse:", host_result.get("ok"))
+            if not host_result.get("ok"):
+                raise SystemExit("host path did not map into container")
 
             blocked = await session.call_tool("parse_ppt_from_path", {"path": "/etc/passwd"})
             denied = json.loads(blocked.content[0].text)

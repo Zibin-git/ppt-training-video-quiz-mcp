@@ -238,7 +238,7 @@ def parse_ppt_path(path: str) -> dict:
 
     Reads are confined to the directories returned by config.allowed_path_roots().
     """
-    source = Path(path).expanduser()
+    source = Path(config.host_to_container(path)).expanduser()
     if not source.is_file():
         raise ToolError("FILE_NOT_FOUND", "文件不存在或不是文件：%s" % path, False)
     if not config.path_is_allowed(source):
@@ -586,6 +586,7 @@ def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False) -> di
         "task_id": task_id,
         "kind": kind,
         "path": str(path),
+        "host_path": config.container_to_host(path),
         "size": path.stat().st_size,
         "mime": mime,
     }

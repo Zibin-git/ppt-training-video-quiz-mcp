@@ -71,6 +71,13 @@ def health() -> dict[str, Any]:
 
 @mcp.tool()
 @envelope
+def describe_paths() -> dict[str, Any]:
+    """返回宿主/容器路径映射规则：PPT 该放哪个目录、产物在宿主哪里打开。"""
+    return service.config.describe_paths()
+
+
+@mcp.tool()
+@envelope
 def parse_ppt_from_path(path: str) -> dict[str, Any]:
     """解析允许目录内的本机 .pptx 文件，返回 upload_id 和逐页文本。仅用于本地 stdio 模式。"""
     return service.parse_ppt_path(path)

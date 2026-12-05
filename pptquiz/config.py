@@ -145,3 +145,64 @@ def path_is_allowed(path) -> bool:
         except ValueError:
             continue
     return False
+
+
+# ---------------------------------------------------------------------------
+# Host <-> container path mapping
+# ---------------------------------------------------------------------------
+# In Docker stdio mode the service sees /ppt and /app/storage, while the
+# WorkBuddy agent lives on the host and needs real Windows paths to open or
+# download an artifact. These env vars describe the mount, set in mcp.json.
+# They are empty for native-Python mode, where paths are already host paths.
+HOST_SHARE = os.environ.get("PPTVS_HOST_SHARE", "").strip().rstrip("/\\")
+HOST_STORAGE = os.environ.get("PPTVS_HOST_STORAGE", "").strip().rstrip("/\\")
+CONTAINER_PPT = "/ppt"
+# Fixed mount point inside the image. Do not derive from STORAGE: in native
+# Windows mode STORAGE is a Windows path, not the container mount point.
+CONTAINER_STORAGE = "/app/storage"
+
+
+def container_to_host(path) -> str:
+    """Map a container path to the host path the agent can open/download."""
+    raw = str(path or "").replace("\\", "/")
+    if HOST_STORAGE and raw.startswith(CONTAINER_STORAGE):
+        return HOST_STORAGE + raw[len(CONTAINER_STORAGE):]
+    if HOST_SHARE and raw.startswith(CONTAINER_PPT + "/"):
+        return HOST_SHARE + raw[len(CONTAINER_PPT):]
+    return str(path)
+
+
+def host_to_container(path) -> str:
+    """Map a host path under the shared dir back to its container path.
+
+    HOST_STORAGE is nested inside HOST_SHARE, so it must be checked first;
+    otherwise a storage path is wrongly mapped to /ppt/storage/... .
+    """
+    raw = str(path or "").replace("\\", "/")
+    if HOST_STORAGE:
+        base = HOST_STORAGE.replace("\\", "/").rstrip("/")
+        if raw.lower().startswith(base.lower() + "/"):
+            return CONTAINER_STORAGE + raw[len(base):]
+    if HOST_SHARE:
+        base = HOST_SHARE.replace("\\", "/").rstrip("/")
+        if raw.lower().startswith(base.lower() + "/"):
+            return CONTAINER_PPT + raw[len(base):]
+    return str(path)
+
+
+def describe_paths() -> dict:
+    """Return the path mapping so an agent can decide how to pass files."""
+    return {
+        "mode": "docker" if HOST_SHARE or HOST_STORAGE else "native",
+        "host_share": HOST_SHARE,
+        "host_storage": HOST_STORAGE,
+        "container_ppt": CONTAINER_PPT,
+        "container_storage": CONTAINER_STORAGE,
+        "allowed_roots": [str(r) for r in allowed_path_roots()],
+        "hint": (
+            "Docker 模式：先把宿主 PPT 放到 host_share 目录，再传 "
+            "container_ppt/文件名；产物用 get_artifact 的 host_path 在宿主打开。"
+            if HOST_SHARE or HOST_STORAGE else
+            "原生模式：直接传宿主绝对路径；产物路径已在宿主，可直接打开。"
+        ),
+    }
