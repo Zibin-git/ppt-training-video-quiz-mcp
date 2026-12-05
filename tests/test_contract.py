@@ -13,6 +13,7 @@ EXPECTED_TOOLS = {
     "parse_ppt_from_path",
     "parse_ppt_base64",
     "analyze_slides",
+    "validate_analysis",
     "start_generation",
     "get_task_status",
     "list_tasks",

@@ -6,6 +6,7 @@ This is a development smoke test, not a unit test: it starts
 protocol over stdio, exactly like WorkBuddy does.
 """
 import asyncio
+import copy
 import json
 import sys
 import uuid
@@ -118,6 +119,61 @@ async def main():
             print("path boundary:", denied.get("error", {}).get("code"))
             if denied.get("ok") or denied.get("error", {}).get("code") != "PATH_NOT_ALLOWED":
                 raise SystemExit("path allowlist did not block /etc/passwd")
+
+            if "validate_analysis" not in names:
+                raise SystemExit("validate_analysis tool missing")
+
+            agent_payload = {
+                "analysis": {
+                    "logic": "测试主线",
+                    "key_points": [{"id": 1, "text": "要点一：测试内容", "slides": [1]}],
+                },
+                "stories": [{
+                    "title": "故事", "synopsis": "这是一个测试故事。",
+                    "keywords": ["test"], "point_ids": [1],
+                }],
+                "quiz": {"questions": [{
+                    "type": "single", "point_id": 1, "question": "测试题？",
+                    "options": [{"key": "A", "text": "对"}, {"key": "B", "text": "错"}],
+                    "answer": ["A"], "explanation": "依据要点一",
+                }]},
+                "scope": SCOPE,
+            }
+            validated = await session.call_tool("validate_analysis", agent_payload)
+            vdata = json.loads(validated.content[0].text)
+            print("validate_analysis:", vdata.get("ok"),
+                  vdata.get("data", {}).get("valid"),
+                  vdata.get("data", {}).get("fingerprint"))
+            if not vdata.get("ok") or not vdata.get("data", {}).get("valid"):
+                raise SystemExit(
+                    "valid agent payload rejected: %s"
+                    % vdata.get("data", {}).get("errors")
+                )
+
+            bad_payload = copy.deepcopy(agent_payload)
+            bad_payload["stories"][0]["point_ids"] = [99]
+            rejected = await session.call_tool("validate_analysis", bad_payload)
+            rdata = json.loads(rejected.content[0].text)
+            print("validate bad payload:", rdata.get("data", {}).get("errors"))
+            if rdata.get("data", {}).get("valid"):
+                raise SystemExit("dangling point_ids were not rejected")
+
+            submitted = await session.call_tool("start_generation", {
+                "stories": agent_payload["stories"],
+                "analysis": agent_payload["analysis"],
+                "quiz": agent_payload["quiz"],
+                "analysis_source": "agent",
+                "analysis_model": "docker-smoke-main",
+                "quiz_enabled": False,
+                "idempotency_key": "docker-agent-" + uuid.uuid4().hex[:8],
+                "scope": SCOPE,
+            })
+            sdata = json.loads(submitted.content[0].text)
+            print("agent submit:", sdata.get("ok"),
+                  sdata.get("data", {}).get("analysis_source"),
+                  sdata.get("data", {}).get("input_fingerprint"))
+            if not sdata.get("ok") or sdata.get("data", {}).get("analysis_source") != "agent":
+                raise SystemExit("agent submission failed: %s" % sdata.get("error"))
 
             print("DOCKER MCP SMOKE OK")
 

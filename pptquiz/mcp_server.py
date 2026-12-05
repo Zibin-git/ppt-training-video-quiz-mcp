@@ -25,6 +25,11 @@ mcp = FastMCP(
         "对同一批内容重试用相同 idempotency_key，避免重复计费。"
         "每个工具都要传同一个 scope（用户/会话标识）：不同 scope 的任务、上传和产物互相不可见。"
         "免费档全局串行并强制调用间隔；付费档按配置并行，但每个 scope 有并发配额。"
+        "结构化分析可交给 agent 主模型：parse_ppt_* 拿到逐页文本后自行产出 "
+        "analysis/stories/quiz，用 validate_analysis 自检，再用 "
+        "start_generation(analysis_source='agent') 提交。MCP 只保留确定性工作："
+        "校验、出图、TTS、视频合成、HTML/zip、任务状态与产物找回。"
+        "校验失败默认拒绝；on_invalid='fallback' 则在入队前用默认 LLM 重做。"
     ),
 )
 
@@ -106,6 +111,22 @@ def analyze_slides(
 
 @mcp.tool()
 @envelope
+def validate_analysis(
+    analysis: dict[str, Any],
+    stories: list[dict[str, Any]],
+    quiz: Optional[dict[str, Any]] = None,
+    slide_count: int = 0,
+    scope: Optional[str] = None,
+) -> dict[str, Any]:
+    """提交前自检 agent 产出的结构化分析：返回 valid/errors/normalized/fingerprint，不排队、不调 LLM。"""
+    return service.validate_analysis(
+        analysis=analysis, stories=stories, quiz=quiz,
+        slide_count=slide_count, scope=scope,
+    )
+
+
+@mcp.tool()
+@envelope
 def start_generation(
     stories: list[dict[str, Any]],
     analysis: Optional[dict[str, Any]] = None,
@@ -117,8 +138,15 @@ def start_generation(
     quiz_type: str = "mixed",
     idempotency_key: Optional[str] = None,
     scope: Optional[str] = None,
+    quiz: Optional[dict[str, Any]] = None,
+    analysis_source: str = "legacy",
+    on_invalid: str = "reject",
+    slides: Optional[list[dict[str, Any]]] = None,
+    upload_id: Optional[str] = None,
+    focus: str = "",
+    analysis_model: str = "",
 ) -> dict[str, Any]:
-    """提交生成任务并立即返回 task_id。任务归属 scope；idempotency_key 只在同 scope 内去重。"""
+    """提交生成任务并返回 task_id。analysis_source='agent' 时严格校验 agent 产物；MCP 只做确定性生产。"""
     return service.start_generation(
         stories=stories,
         analysis=analysis,
@@ -130,6 +158,13 @@ def start_generation(
         quiz_type=quiz_type,
         idempotency_key=idempotency_key,
         scope=scope,
+        quiz=quiz,
+        analysis_source=analysis_source,
+        on_invalid=on_invalid,
+        slides=slides,
+        upload_id=upload_id,
+        focus=focus,
+        analysis_model=analysis_model,
     )
 
 

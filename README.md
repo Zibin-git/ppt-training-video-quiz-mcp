@@ -141,8 +141,9 @@ docker build -t pptquiz-mcp:latest .
 | `describe_paths` | 返回宿主/容器路径映射规则，agent 据此决定怎么传文件、去哪打开产物 |
 | `parse_ppt_from_path` | 解析本地 `.pptx`（stdio 模式推荐），可传容器路径或宿主绝对路径 |
 | `parse_ppt_base64` | 解析 base64 上传的 `.pptx` |
-| `analyze_slides` | 生成 key_points 和故事链 |
-| `start_generation` | 提交异步生成任务，返回 `task_id` |
+| `analyze_slides` | 用默认 LLM 生成 key_points 和故事链（旧路径） |
+| `validate_analysis` | 提交前自检 agent 产出的 analysis/stories/quiz，返回 valid/errors/fingerprint |
+| `start_generation` | 提交异步生成任务，返回 `task_id`；`analysis_source="agent"` 走严格契约 |
 | `get_task_status` | 查询进度、日志、视频列表、考核题 |
 | `list_tasks` | 列出任务（仅元数据） |
 | `list_artifacts` | 列出所有任务实际存在的生成物及宿主路径，可按 state 过滤 |
@@ -150,15 +151,37 @@ docker build -t pptquiz-mcp:latest .
 | `get_quiz` | 返回考核题 |
 | `get_artifact` | 定位 zip / html / quiz / mp4 等产物 |
 
-**所有 12 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
+**所有 13 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
 
-典型调用顺序：
+典型调用顺序（旧路径，MCP 自己做分析）：
 
 ```text
 parse_ppt_from_path(scope="user-A") → analyze_slides(scope="user-A")
 → start_generation(scope="user-A", idempotency_key="ppt-v1")
 → get_task_status / wait_for_task(scope="user-A") → get_artifact(scope="user-A")
 ```
+
+### Agent 主模型做结构化分析（推荐）
+
+LLM 推理交给 agent 自己的主模型，MCP 只保留确定性工作：严格校验、出图、TTS、视频合成、HTML/zip、任务状态与产物找回。这样要点/故事链/题目由更强的模型产出，同时不丢幂等、隔离和历史产物能力。
+
+```text
+parse_ppt_from_path(scope="user-A")
+→ agent 自己读逐页文本，产出 analysis / stories / quiz
+→ validate_analysis(..., scope="user-A")             # 先看 valid / errors
+→ start_generation(..., analysis_source="agent",
+                   analysis_model="当前主模型",
+                   quiz=quiz, scope="user-A")         # 校验通过后入队
+→ get_task_status / wait_for_task → get_artifact
+```
+
+契约要点（`pptquiz/contract.py`，版本 1）：
+
+- `analysis.key_points` 非空，每项 `id` 正整数且唯一、`text` 非空、`slides` 可选。
+- 每个 `stories[].point_ids` 必须引用已存在的要点 id；**悬空 id 直接报错，不再静默丢弃**。
+- `quiz.questions` 每题至少 2 个选项，`answer` 必须落在选项 key 内，单选 1 个、多选 ≥2 个；`point_id` 若非 0 必须存在。
+- 校验失败默认返回 `INVALID_ARGUMENT` 且**不入队**；传 `on_invalid="fallback"` 时，用默认 LLM 在入队前重做分析与出题（需同时传 `slides` 或 `upload_id`），不会留下半成品视频。
+- agent 提供的 quiz 在入队前已校验，worker 跳过 LLM 出题，任务 meta 里 `quiz_source="agent"`。
 
 ### 统一返回结构
 
@@ -179,6 +202,8 @@ parse_ppt_from_path(scope="user-A") → analyze_slides(scope="user-A")
 start_generation(..., idempotency_key="ppt-v1-2026") → {"task_id": "...", "idempotent": false}
 再次相同调用                                        → {"task_id": 同上, "idempotent": true}
 ```
+
+旧路径（legacy）的键派生规则保持不变。agent 路径会把 `scope + key + 内容指纹` 一起 hash：**同一个 key 但 analysis/stories/quiz 内容不同，会得到不同 task_id**，不会误命中旧任务。返回值新增 `analysis_source` 与 `input_fingerprint`，任务 meta 新增 `analysis_model`、`input_fingerprint`、`quiz_source`。
 
 ## 任务与产物目录
 

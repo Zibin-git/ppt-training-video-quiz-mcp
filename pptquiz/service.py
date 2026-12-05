@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-from . import config, llm, ppt_parser, presentation, quiz_engine, scheduler, story_engine
+from . import config, contract, llm, ppt_parser, presentation, quiz_engine, scheduler, story_engine
 
 TASK_QUEUE: "queue.Queue[tuple[str, str]]" = queue.Queue()
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -218,6 +218,12 @@ def health(scope=None) -> dict:
             "count": config.QUIZ_COUNT,
             "type": config.QUIZ_TYPE,
         },
+        "analysis_contract": {
+            "version": contract.VERSION,
+            "agent_path": "start_generation(analysis_source='agent', ...)",
+            "validate_tool": "validate_analysis",
+            "strict_by_default": False,
+        },
         "queued": TASK_QUEUE.qsize(),
         "sequential": config.llm_tier() == "free" and config.global_parallel() == 1,
     }
@@ -382,15 +388,72 @@ def _normalize_quiz_cfg(enabled, count, qtype) -> dict:
     }
 
 
-def _task_id_for_key(key: str, scope=None) -> str:
+def _task_id_for_key(key: str, scope=None, fingerprint: str = "") -> str:
     """Derive a stable UUID from an idempotency key (no key material persisted).
 
     Non-default scopes are prefixed so two users cannot collide on a key.
     The default scope keeps the original derivation for backward compatibility.
+    The agent path mixes in a content fingerprint: the same key with different
+    analysis/stories/quiz no longer collides on an existing task.
     """
     wanted = _scope(scope)
     value = key if wanted == config.DEFAULT_SCOPE else wanted + ":" + key
+    if fingerprint:
+        value += ":" + fingerprint
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "pptquiz-generation:" + value))
+
+
+def validate_analysis(analysis, stories, quiz=None, slide_count: int = 0,
+                      scope=None) -> dict:
+    """Pre-flight check for agent-supplied analysis. No IO, no LLM, no queue."""
+    wanted = _scope(scope)
+    normalized, errors = contract.validate(analysis, stories, quiz, slide_count)
+    return {
+        "scope": wanted,
+        "valid": not errors,
+        "errors": errors,
+        "normalized": normalized,
+        "fingerprint": contract.fingerprint(
+            normalized["analysis"], normalized["stories"], normalized.get("quiz")
+        ) if not errors else "",
+        "contract_version": contract.VERSION,
+    }
+
+
+def _agent_fallback(slides, quiz, slide_count, quiz_enabled, quiz_count,
+                    quiz_type, focus, errors):
+    """Rebuild analysis and quiz with the default LLM before queueing."""
+    if not isinstance(slides, list) or not slides:
+        raise ToolError(
+            "FALLBACK_UNAVAILABLE",
+            "agent 分析未通过校验且无法回退：请提供 slides 或 upload_id；"
+            + "；".join(errors[:5]),
+            False,
+        )
+    try:
+        rebuilt = story_engine.analyze_slides(slides, str(focus or ""))
+    except Exception as exc:
+        raise ToolError("FALLBACK_FAILED", "默认分析回退失败：%s" % exc, True) from exc
+    normalized, rebuild_errors = contract.validate(
+        rebuilt, rebuilt.get("stories"), None, slide_count
+    )
+    if rebuild_errors:
+        raise ToolError(
+            "FALLBACK_INVALID",
+            "默认分析结果也未通过契约校验：" + "；".join(rebuild_errors[:6]),
+            True,
+        )
+    rebuilt_quiz = None
+    # A fallback must finish *before* queueing, including quiz generation.
+    # Never reuse any part of the agent payload that just failed validation.
+    if quiz_enabled:
+        try:
+            rebuilt_quiz = quiz_engine.generate_quiz(
+                normalized["analysis"], quiz_count, quiz_type, slide_count
+            )
+        except Exception as exc:
+            raise ToolError("FALLBACK_FAILED", "默认出题回退失败：%s" % exc, True) from exc
+    return normalized, rebuilt_quiz
 
 
 def start_generation(
@@ -404,17 +467,64 @@ def start_generation(
     quiz_type: str = "mixed",
     idempotency_key: Optional[str] = None,
     scope=None,
+    quiz: Optional[dict] = None,
+    analysis_source: str = "legacy",
+    on_invalid: str = "reject",
+    slides: Optional[list] = None,
+    upload_id: Optional[str] = None,
+    focus: str = "",
+    analysis_model: str = "",
 ) -> dict:
     """Queue a generation task and return {"task_id": id, "idempotent": bool}.
 
-    When *idempotency_key* is supplied, the same key always maps to the same
-    task_id and an existing task is returned without queueing new work. This
-    prevents duplicate LLM/image/TTS charges on agent retries.
+    Legacy path (default) is byte-for-byte compatible with earlier callers.
+    Agent path (``analysis_source="agent"``) validates analysis/stories/quiz
+    before queueing; invalid input is rejected, or rebuilt by the default LLM
+    *before* the task enters the queue so no half-finished video is possible.
     """
-    clean = _clean_stories(stories)
+    wanted = _scope(scope)
+    source = str(analysis_source or "legacy").strip().lower()
+    if source not in ("legacy", "agent"):
+        raise ToolError("INVALID_ARGUMENT", "analysis_source 只能是 legacy 或 agent", False)
+    invalid_action = str(on_invalid or "reject").strip().lower()
+    if invalid_action not in ("reject", "fallback"):
+        raise ToolError("INVALID_ARGUMENT", "on_invalid 只能是 reject 或 fallback", False)
+
+    fingerprint = ""
+    model_name = ""
+    agent_quiz = None
+    if source == "agent":
+        normalized, errors = contract.validate(analysis, stories, quiz, slide_count)
+        if errors:
+            if invalid_action == "reject":
+                raise ToolError(
+                    "INVALID_ARGUMENT",
+                    "agent 结构化分析未通过契约校验：" + "；".join(errors[:8]),
+                    False,
+                )
+            if upload_id and not slides:
+                slides = _slides_from_upload(upload_id, scope=wanted)
+            normalized, agent_quiz = _agent_fallback(
+                slides, quiz, slide_count, quiz_enabled,
+                _normalize_quiz_cfg(quiz_enabled, quiz_count, quiz_type)["count"],
+                quiz_type, focus, errors,
+            )
+            source = "llm_fallback"
+        clean = normalized["stories"]
+        stored_analysis = normalized["analysis"]
+        agent_quiz = agent_quiz or normalized.get("quiz")
+        fingerprint = contract.fingerprint(stored_analysis, clean, agent_quiz)
+        default_model = "agent-main" if source == "agent" else "default-llm"
+        model_name = str(analysis_model or stored_analysis.get("model") or default_model)
+        stored_analysis["source"] = source
+        stored_analysis["model"] = model_name
+        stored_analysis["input_fingerprint"] = fingerprint
+    else:
+        clean = _clean_stories(stories)
+        stored_analysis = analysis if isinstance(analysis, dict) else {}
+
     if aspect not in ("16:9", "9:16", "1:1"):
         aspect = "16:9"
-    wanted = _scope(scope)
     with _IDEMPOTENCY_LOCK:
         if idempotency_key is not None:
             key = str(idempotency_key).strip()
@@ -426,7 +536,7 @@ def start_generation(
                     "idempotency_key 超过 %d 字符" % _MAX_IDEMPOTENCY_KEY,
                     False,
                 )
-            task_id = _task_id_for_key(key, wanted)
+            task_id = _task_id_for_key(key, wanted, fingerprint)
             if load_meta(task_id, wanted) is not None:
                 return {"task_id": task_id, "scope": wanted, "idempotent": True}
         else:
@@ -437,18 +547,30 @@ def start_generation(
             "title": str(title or "PPT 视频演讲").strip()[:80] or "PPT 视频演讲",
             "aspect": aspect,
             "slide_count": max(0, int(slide_count or 0)),
-            "analysis": analysis if isinstance(analysis, dict) else {},
+            "analysis": stored_analysis,
             "stories": clean,
+            "analysis_source": source,
+            "analysis_model": model_name,
+            "input_fingerprint": fingerprint,
             "quiz": _normalize_quiz_cfg(quiz_enabled, quiz_count, quiz_type),
             "state": "queued",
             "stage": "排队中",
             "story_index": 0,
             "created_at": time.time(),
         }
+        if agent_quiz is not None:
+            meta["quiz_result"] = agent_quiz
+            meta["quiz_source"] = "agent" if source == "agent" else "llm_fallback"
         save_meta(meta)
         ensure_worker()
         TASK_QUEUE.put((task_id, wanted))
-        return {"task_id": task_id, "scope": wanted, "idempotent": False}
+        return {
+            "task_id": task_id,
+            "scope": wanted,
+            "idempotent": False,
+            "analysis_source": source,
+            "input_fingerprint": fingerprint,
+        }
 
 
 def _worker_loop(task_id: str, scope: str):
@@ -529,7 +651,15 @@ def _run_task(task_id: str, scope=None):
             _log("故事 %d/%d 视频完成：%s" % (index, len(stories), out.name))
 
         quiz_cfg = meta.get("quiz") or {}
-        if quiz_cfg.get("enabled", config.QUIZ_ENABLED):
+        provided_quiz = meta.get("quiz_result") if meta.get("quiz_source") else None
+        if isinstance(provided_quiz, dict) and provided_quiz.get("questions"):
+            meta["stage"] = "使用入队前已校验的考核题"
+            save_meta(meta)
+            _log("使用 %s 提供的考核题：%d 题（入队前已校验，跳过 LLM 出题）" % (
+                meta.get("quiz_source"),
+                provided_quiz.get("count") or len(provided_quiz["questions"]),
+            ))
+        elif quiz_cfg.get("enabled", config.QUIZ_ENABLED):
             meta["stage"] = "生成考核题目（串行 LLM）"
             save_meta(meta)
             quiz = quiz_engine.generate_quiz(
