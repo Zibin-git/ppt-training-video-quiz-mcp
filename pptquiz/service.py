@@ -18,7 +18,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-from . import config, contract, llm, ppt_parser, presentation, quiz_engine, scheduler, story_engine
+from . import (config, contract, llm, ppt_parser, presentation, progress,
+               quiz_engine, scheduler, story_engine)
 
 TASK_QUEUE: "queue.Queue[tuple[str, str]]" = queue.Queue()
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -145,6 +146,15 @@ def save_meta(meta: dict):
     path.write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    _refresh_progress(meta)
+
+
+def _refresh_progress(meta: dict):
+    """Keep the self-refreshing progress page in sync with task state."""
+    try:
+        progress.write_progress(meta)
+    except Exception:
+        pass
 
 
 def write_log(task_id: str, text: str, scope=None):
@@ -152,6 +162,9 @@ def write_log(task_id: str, text: str, scope=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(time.strftime("[%H:%M:%S] ") + str(text) + "\n")
+    meta = load_meta(task_id, scope)
+    if meta:
+        _refresh_progress(meta)
 
 
 def tail_log(task_id: str, lines: int = 30, scope=None) -> str:
@@ -538,7 +551,14 @@ def start_generation(
                 )
             task_id = _task_id_for_key(key, wanted, fingerprint)
             if load_meta(task_id, wanted) is not None:
-                return {"task_id": task_id, "scope": wanted, "idempotent": True}
+                return {
+                    "task_id": task_id,
+                    "scope": wanted,
+                    "idempotent": True,
+                    "progress_html_path": config.container_to_host(
+                        progress.path_for(task_id, wanted)
+                    ),
+                }
         else:
             task_id = str(uuid.uuid4())
         meta = {
@@ -570,6 +590,9 @@ def start_generation(
             "idempotent": False,
             "analysis_source": source,
             "input_fingerprint": fingerprint,
+            "progress_html_path": config.container_to_host(
+                progress.path_for(task_id, wanted)
+            ),
         }
 
 
@@ -696,6 +719,15 @@ def _run_task(task_id: str, scope=None):
 
 
 # ------------------------------------------------------------ status / files
+
+def progress_html(task_id: str, scope=None) -> dict:
+    """Refresh and return the self-updating progress page for a task."""
+    wanted = _scope(scope)
+    meta = load_meta(task_id, wanted)
+    if not meta:
+        raise ToolError("TASK_NOT_FOUND", "任务不存在：%s" % task_id, False)
+    return progress.write_progress(meta)
+
 
 def get_status(task_id: str, scope=None) -> dict:
     """Return task state, stage, progress, quiz result, videos and log tail."""

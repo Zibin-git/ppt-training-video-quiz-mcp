@@ -191,6 +191,19 @@ async def main():
                   sdata.get("data", {}).get("input_fingerprint"))
             if not sdata.get("ok") or sdata.get("data", {}).get("analysis_source") != "agent":
                 raise SystemExit("agent submission failed: %s" % sdata.get("error"))
+            if not sdata["data"].get("progress_html_path"):
+                raise SystemExit("start_generation missing progress_html_path")
+
+            task_id = sdata["data"]["task_id"]
+            prog = await session.call_tool("progress_html", {
+                "task_id": task_id, "scope": SCOPE,
+            })
+            pdata = json.loads(prog.content[0].text)
+            print("progress page:", pdata.get("ok"),
+                  pdata.get("data", {}).get("host_path"),
+                  "refresh=", pdata.get("data", {}).get("auto_refresh_seconds"))
+            if not pdata.get("ok") or not pdata.get("data", {}).get("auto_refresh_seconds"):
+                raise SystemExit("progress_html failed")
 
             print("DOCKER MCP SMOKE OK")
 

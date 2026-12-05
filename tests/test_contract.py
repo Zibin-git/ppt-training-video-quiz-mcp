@@ -9,6 +9,7 @@ from pptquiz.mcp_server import mcp, start_generation
 
 EXPECTED_TOOLS = {
     "usage_guide",
+    "progress_html",
     "health",
     "describe_paths",
     "parse_ppt_from_path",
@@ -53,6 +54,7 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIsNone(result["error"])
         self.assertIn("task_id", result["data"])
+        self.assertIn("progress_html_path", result["data"])
         self.assertIsInstance(result["data"], dict)
 
     def test_envelope_error_structured(self):

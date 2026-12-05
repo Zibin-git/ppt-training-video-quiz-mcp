@@ -138,6 +138,7 @@ docker build -t pptquiz-mcp:latest .
 | 工具 | 作用 |
 |---|---|
 | `usage_guide` | **第一步调用**：返回可调要求与 MCP 固定能力的勾选表、默认值和推荐流程 |
+| `progress_html` | 生成/刷新实时进度页，返回宿主路径供结果区预览 |
 | `health` | 检查 provider、密钥、FFmpeg 状态 |
 | `describe_paths` | 返回宿主/容器路径映射规则，agent 据此决定怎么传文件、去哪打开产物 |
 | `parse_ppt_from_path` | 解析本地 `.pptx`（stdio 模式推荐），可传容器路径或宿主绝对路径 |
@@ -193,6 +194,15 @@ MCP 固定提供（已勾选，不可改）
 | `pptquiz://usage` resource | 机器可读 JSON | 宿主支持 resources 时按需读取 |
 
 清单由 `pptquiz/usage.py` 单一维护，默认值和数量上限直接读 `config` / `contract`，不会与真实工具签名脱节。agent 把用户勾选的 id 按表中 `param` 字段映射到工具参数即可。
+
+### 实时进度页与结果区预览
+
+MCP 是 stdio 子进程，协议里没有"命令宿主打开边栏"的原语，所以自动打开拆成两步：
+
+1. **MCP 侧**：`start_generation` 返回 `data.progress_html_path`；worker 在每次状态或日志变化时重写这个 HTML。页面每 3 秒自动刷新，显示 11 步时间线、当前阶段、故事进度和日志尾部。
+2. **Agent 侧**：拿到 `task_id` 和路径后立刻用宿主的产物预览能力打开该 HTML——在 WorkBuddy 中会出现在右侧结果区的「网页」页签。server 的 `instructions` 已写明这一步，agent 会自动执行；任务结束后再展示 `get_artifact` 的最终产物。
+
+运行中也可随时调用 `progress_html(task_id, scope)` 刷新并重新拿到路径。进度页写在 `storage/<scope>/<task_id>/progress.html`，随任务一起持久化。
 
 典型调用顺序（旧路径，MCP 自己做分析）：
 

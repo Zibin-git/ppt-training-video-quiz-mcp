@@ -24,6 +24,9 @@ mcp = FastMCP(
         "每个工具统一返回 {ok, data, error}；error 含 code/message/retryable。"
         "生成是异步任务：先 start_generation 拿到 task_id，再用 get_task_status 或 "
         "wait_for_task 查看进度；最终产物用 get_artifact 获取。"
+        "提交后立刻调用 progress_html(task_id) 拿到 host_path，并用宿主的产物预览能力"
+        "（结果区 / 预览面板）打开这个 HTML，让用户实时看到步骤和进度；"
+        "该页每 3 秒自动刷新，任务结束后再展示最终产物。"
         "对同一批内容重试用相同 idempotency_key，避免重复计费。"
         "每个工具都要传同一个 scope（用户/会话标识）：不同 scope 的任务、上传和产物互相不可见。"
         "免费档全局串行并强制调用间隔；付费档按配置并行，但每个 scope 有并发配额。"
@@ -187,6 +190,13 @@ def start_generation(
         focus=focus,
         analysis_model=analysis_model,
     )
+
+
+@mcp.tool()
+@envelope
+def progress_html(task_id: str, scope: Optional[str] = None) -> dict[str, Any]:
+    """生成并刷新任务实时进度页（每 3 秒自动刷新），返回宿主路径供结果区预览。"""
+    return service.progress_html(task_id, scope=scope)
 
 
 @mcp.tool()
