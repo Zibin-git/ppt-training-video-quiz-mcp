@@ -2,6 +2,7 @@
 """Contract tests: tool names, error envelope, idempotency, path allowlist."""
 import os
 import unittest
+import uuid
 
 from pptquiz import service
 from pptquiz.mcp_server import mcp, start_generation
@@ -92,13 +93,16 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(outcome["error"]["code"], "INVALID_ARGUMENT")
 
     def test_idempotency_same_task(self):
+        key = "contract-idem-" + uuid.uuid4().hex[:8]
         first = service.start_generation(
-            STORIES, quiz_enabled=False, idempotency_key="contract-idem-1"
+            STORIES, quiz_enabled=False, idempotency_key=key
         )
         second = service.start_generation(
-            STORIES, quiz_enabled=False, idempotency_key="contract-idem-1"
+            STORIES, quiz_enabled=False, idempotency_key=key
         )
-        self.assertEqual(first, second)
+        self.assertEqual(first["task_id"], second["task_id"])
+        self.assertFalse(first["idempotent"])
+        self.assertTrue(second["idempotent"])
 
     def test_no_key_creates_distinct_tasks(self):
         a = service.start_generation(STORIES, quiz_enabled=False)

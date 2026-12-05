@@ -23,6 +23,8 @@ mcp = FastMCP(
         "生成是异步任务：先 start_generation 拿到 task_id，再用 get_task_status 或 "
         "wait_for_task 查看进度；最终产物用 get_artifact 获取。"
         "对同一批内容重试用相同 idempotency_key，避免重复计费。"
+        "每个工具都要传同一个 scope（用户/会话标识）：不同 scope 的任务、上传和产物互相不可见。"
+        "免费档全局串行并强制调用间隔；付费档按配置并行，但每个 scope 有并发配额。"
     ),
 )
 
@@ -64,30 +66,30 @@ def main():
 
 @mcp.tool()
 @envelope
-def health() -> dict[str, Any]:
-    """检查服务健康状态、密钥是否就绪、provider 和 ffmpeg 是否可用。"""
-    return service.health()
+def health(scope: Optional[str] = None) -> dict[str, Any]:
+    """检查健康状态、密钥、provider、隔离 namespace 与调度档位。"""
+    return service.health(scope=scope)
 
 
 @mcp.tool()
 @envelope
-def describe_paths() -> dict[str, Any]:
-    """返回宿主/容器路径映射规则：PPT 该放哪个目录、产物在宿主哪里打开。"""
-    return service.config.describe_paths()
+def describe_paths(scope: Optional[str] = None) -> dict[str, Any]:
+    """返回宿主/容器路径映射规则、scope 与档位配置，agent 据此决定怎么传文件。"""
+    return service.config.describe_paths(scope=scope)
 
 
 @mcp.tool()
 @envelope
-def parse_ppt_from_path(path: str) -> dict[str, Any]:
-    """解析允许目录内的本机 .pptx 文件，返回 upload_id 和逐页文本。仅用于本地 stdio 模式。"""
-    return service.parse_ppt_path(path)
+def parse_ppt_from_path(path: str, scope: Optional[str] = None) -> dict[str, Any]:
+    """解析允许目录内的本机 .pptx，返回 upload_id 和逐页文本；上传记录归属于 scope。"""
+    return service.parse_ppt_path(path, scope=scope)
 
 
 @mcp.tool()
 @envelope
-def parse_ppt_base64(name: str, data: str) -> dict[str, Any]:
-    """解析 base64 编码的 .pptx 内容（可带 data URL 前缀），返回 upload_id 和逐页文本。"""
-    return service.parse_ppt_base64(name, data)
+def parse_ppt_base64(name: str, data: str, scope: Optional[str] = None) -> dict[str, Any]:
+    """解析 base64 编码的 .pptx（可带 data URL 前缀），上传记录归属于 scope。"""
+    return service.parse_ppt_base64(name, data, scope=scope)
 
 
 @mcp.tool()
@@ -96,9 +98,10 @@ def analyze_slides(
     upload_id: Optional[str] = None,
     slides: Optional[list[dict[str, Any]]] = None,
     focus: str = "",
+    scope: Optional[str] = None,
 ) -> dict[str, Any]:
-    """把幻灯片分析成 key_points 与故事链；可传 upload_id 或直接传 slides。"""
-    return service.analyze(upload_id=upload_id, slides=slides, focus=focus)
+    """把幻灯片分析成 key_points 与故事链；upload_id 必须属于当前 scope。"""
+    return service.analyze(upload_id=upload_id, slides=slides, focus=focus, scope=scope)
 
 
 @mcp.tool()
@@ -113,8 +116,9 @@ def start_generation(
     quiz_count: int = 6,
     quiz_type: str = "mixed",
     idempotency_key: Optional[str] = None,
+    scope: Optional[str] = None,
 ) -> dict[str, Any]:
-    """提交生成任务并立即返回 task_id；后台串行执行。传 idempotency_key 可安全重试去重。"""
+    """提交生成任务并立即返回 task_id。任务归属 scope；idempotency_key 只在同 scope 内去重。"""
     return service.start_generation(
         stories=stories,
         analysis=analysis,
@@ -125,28 +129,29 @@ def start_generation(
         quiz_count=quiz_count,
         quiz_type=quiz_type,
         idempotency_key=idempotency_key,
+        scope=scope,
     )
 
 
 @mcp.tool()
 @envelope
-def get_task_status(task_id: str) -> dict[str, Any]:
-    """查询任务状态、阶段、进度、日志尾部、视频列表和考核题。"""
-    return service.get_status(task_id)
+def get_task_status(task_id: str, scope: Optional[str] = None) -> dict[str, Any]:
+    """查询任务状态、阶段、进度、日志尾部、视频列表和考核题；跨 scope 返回 TASK_NOT_FOUND。"""
+    return service.get_status(task_id, scope=scope)
 
 
 @mcp.tool()
 @envelope
-def list_tasks() -> dict[str, Any]:
-    """列出所有任务，按创建时间倒序。"""
-    return service.list_tasks()
+def list_tasks(scope: Optional[str] = None) -> dict[str, Any]:
+    """只列出当前 scope 的任务，按创建时间倒序。"""
+    return service.list_tasks(scope=scope)
 
 
 @mcp.tool()
 @envelope
-def list_artifacts(state: Optional[str] = None) -> dict[str, Any]:
-    """列出所有任务实际存在的生成物及宿主路径，可按 state 过滤；用于找回历史产物。"""
-    return service.list_artifacts(state=state)
+def list_artifacts(state: Optional[str] = None, scope: Optional[str] = None) -> dict[str, Any]:
+    """只列出当前 scope 的生成物及宿主路径，可按 state 过滤；用于找回历史产物。"""
+    return service.list_artifacts(state=state, scope=scope)
 
 
 @mcp.tool()
@@ -155,16 +160,17 @@ def wait_for_task(
     task_id: str,
     timeout: float = 120.0,
     interval: float = 2.0,
+    scope: Optional[str] = None,
 ) -> dict[str, Any]:
-    """等待任务进入终态（done/failed/interrupted）或超时；timeout 上限 300 秒。"""
-    return service.wait_for_task(task_id, timeout=timeout, interval=interval)
+    """等待当前 scope 的任务进入终态或超时；timeout 上限 300 秒。"""
+    return service.wait_for_task(task_id, timeout=timeout, interval=interval, scope=scope)
 
 
 @mcp.tool()
 @envelope
-def get_quiz(task_id: str) -> dict[str, Any]:
-    """返回生成的考核题（题目、选项、答案、解析）。"""
-    return service.get_quiz(task_id)
+def get_quiz(task_id: str, scope: Optional[str] = None) -> dict[str, Any]:
+    """返回当前 scope 任务的考核题（题目、选项、答案、解析）。"""
+    return service.get_quiz(task_id, scope=scope)
 
 
 @mcp.tool()
@@ -173,9 +179,10 @@ def get_artifact(
     task_id: str,
     kind: str = "zip",
     as_base64: bool = False,
+    scope: Optional[str] = None,
 ) -> dict[str, Any]:
-    """定位产物。kind: zip|html|quiz|meta|log|mp4|mp4:1；as_base64 仅适合小文件。"""
-    return service.get_artifact(task_id, kind=kind, as_base64=as_base64)
+    """定位当前 scope 的产物。kind: zip|html|quiz|meta|log|mp4|mp4:1；as_base64 仅适合小文件。"""
+    return service.get_artifact(task_id, kind=kind, as_base64=as_base64, scope=scope)
 
 
 if __name__ == "__main__":

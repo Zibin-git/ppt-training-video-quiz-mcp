@@ -20,8 +20,37 @@ try:
 except ImportError:  # executed as a standalone script
     import config
 
-CALL_LOCK = threading.Lock()
+CALL_LOCK = threading.Lock()  # kept for compatibility; use _call_slot()
+_GATES_LOCK = threading.Lock()
+_GATES = {}
+_MIN_GATE = threading.Lock()
+_LAST_CALL = 0.0
 DEFAULT_MODELS = "glm-4.7-flash,glm-4.5-flash,glm-4-flash-250414"
+
+
+def _call_slot():
+    """Free tier: one call at a time. Paid tier: up to global_parallel()."""
+    limit = 1 if config.llm_tier() == "free" else config.global_parallel()
+    key = (config.llm_tier(), limit)
+    with _GATES_LOCK:
+        gate = _GATES.get(key)
+        if gate is None:
+            gate = threading.BoundedSemaphore(limit)
+            _GATES[key] = gate
+        return gate
+
+
+def _wait_turn():
+    """Enforce the minimum gap between provider calls in the free tier."""
+    global _LAST_CALL
+    interval = config.min_call_interval()
+    if interval <= 0:
+        return
+    with _MIN_GATE:
+        wait = _LAST_CALL + interval - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_CALL = time.time()
 
 
 class LLMError(RuntimeError):
@@ -182,7 +211,8 @@ def llm_chat(system, user, temperature=0.4, timeout=90):
             "LLM provider '%s' 未配置或缺少密钥（检查 .env / 环境变量）" % provider.name
         )
     last = "unknown error"
-    with CALL_LOCK:
+    with _call_slot():
+        _wait_turn()
         for round_no in range(4):
             for model in provider.models:
                 try:
@@ -318,4 +348,6 @@ def generate_image_bytes(prompt, size, timeout=120):
         raise LLMError(
             "出图 provider '%s' 未配置或缺少密钥（检查 .env / 环境变量）" % provider.name
         )
-    return provider.generate(prompt, size, timeout)
+    with _call_slot():
+        _wait_turn()
+        return provider.generate(prompt, size, timeout)

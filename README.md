@@ -23,6 +23,30 @@ pptquiz/service.py        ← 任务队列 / 状态 / 产物
 
 没有 HTTP server，也没有 Web UI。所有能力通过 MCP tools 暴露。
 
+## 隔离模型（scope + tier）
+
+MCP stdio 协议本身不带用户身份，所以**调用方必须显式传 `scope`**（用户 ID 或会话 ID）。同一个任务链路上所有工具传同一个 scope；不传时用 `PPTVS_DEFAULT_SCOPE`（默认 `default`），和历史任务完全兼容。
+
+- 每个 scope 有独立的 `tasks/`、`storage/`、`uploads/` 子目录（default scope 仍用根目录，历史产物无需迁移）。
+- `list_tasks`、`list_artifacts` 只返回当前 scope；`get_task_status`、`get_quiz`、`get_artifact` 跨 scope 一律返回 `TASK_NOT_FOUND`，不泄露任务是否存在。
+- `upload_id` 也带 scope，A 用户的上传记录不能被 B 用户拿去分析。
+- `idempotency_key` 只在同 scope 内去重，不同用户用相同 key 不会互相命中。
+- 文件读取白名单可按 scope 收窄：`PPTVS_SCOPE_PATHS=alice=D:/ppt/alice;bob=D:/ppt/bob`。
+
+时间隔离由档位控制（环境变量，进程启动时生效）：
+
+| 配置 | 免费档 `free`（默认） | 付费档 `paid` |
+|---|---|---|
+| 全局并发任务 | 1 | `PPTVS_MAX_PARALLEL`，默认 4 |
+| 单次 scope 并发 | 1 | `PPTVS_TENANT_MAX_PARALLEL`，默认 2 |
+| LLM 调用最小间隔 | `PPTVS_MIN_CALL_INTERVAL`，默认 1.5 秒 | 0 |
+| 跨进程互斥 | 任务级文件锁 | 无（允许并行） |
+| 429 退避 | 保留（2/5/8 秒） | 保留 |
+
+免费档用全局单 worker + 文件锁保证即使启动了多个 server 进程也不会重叠调用；付费档取消强制间隔并开多 worker，但单个 scope 仍有配额，避免一个用户占满所有槽位。`health` 会返回 `tier`、`global_parallel`、`tenant_parallel`、`min_call_interval` 和 `scheduler.active_by_scope`，可用来核对当前策略。
+
+如果多个进程共用同一组宿主挂载目录，重启恢复默认会扫描全部 scope；可设 `PPTVS_RECOVER_SCOPE=alice` 让每个进程只恢复自己负责的 scope，避免把别的进程排队中的任务误标为中断。
+
 ## 本地安装（PowerShell）
 
 ```powershell
@@ -126,10 +150,14 @@ docker build -t pptquiz-mcp:latest .
 | `get_quiz` | 返回考核题 |
 | `get_artifact` | 定位 zip / html / quiz / mp4 等产物 |
 
+**所有 12 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
+
 典型调用顺序：
 
 ```text
-parse_ppt_from_path → analyze_slides → start_generation → get_task_status / wait_for_task → get_artifact
+parse_ppt_from_path(scope="user-A") → analyze_slides(scope="user-A")
+→ start_generation(scope="user-A", idempotency_key="ppt-v1")
+→ get_task_status / wait_for_task(scope="user-A") → get_artifact(scope="user-A")
 ```
 
 ### 统一返回结构
@@ -154,12 +182,13 @@ start_generation(..., idempotency_key="ppt-v1-2026") → {"task_id": "...", "ide
 
 ## 任务与产物目录
 
-- 任务元数据：`tasks/<task_id>.json`
+- 任务元数据：`tasks/<task_id>.json`（非 default scope 为 `tasks/s-<scope哈希>/<task_id>.json`）
 - 任务日志：`tasks/<task_id>.log`
 - 产物：`storage/<task_id>/`（视频、`presentation.html`、`presentation_bundle.zip`）
+- 上传解析结果：`uploads/<upload_id>.json`（同样按 scope 分目录）
 
-这些目录都已在 `.gitignore` 中。Docker 模式下它们分别位于宿主 `ppt-mcp-share/tasks` 和 `ppt-mcp-share/storage`，跨容器重启保留；在 chat 中用 `list_artifacts` 即可找回任意历史任务的产物。
+这些目录都已在 `.gitignore` 中。Docker 模式下它们分别位于宿主 `ppt-mcp-share/tasks` 和 `ppt-mcp-share/storage`，跨容器重启保留；在 chat 中用 `list_artifacts(scope=...)` 即可找回当前 scope 的历史产物。
 
 ## 状态
 
-目前仅在本地调试，**尚未推送到 GitHub**。调试通过后可以新建独立 public/private 仓库并推送。
+已推送到 `https://github.com/Zibin-git/ppt-training-video-quiz-mcp`。本轮隔离改造完成后需再提交推送。

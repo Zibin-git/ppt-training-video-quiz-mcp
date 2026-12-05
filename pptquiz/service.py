@@ -18,9 +18,9 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-from . import config, llm, ppt_parser, presentation, quiz_engine, story_engine
+from . import config, llm, ppt_parser, presentation, quiz_engine, scheduler, story_engine
 
-TASK_QUEUE: "queue.Queue[str]" = queue.Queue()
+TASK_QUEUE: "queue.Queue[tuple[str, str]]" = queue.Queue()
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _WORKER_LOCK = threading.Lock()
 _WORKER_STARTED = False
@@ -46,60 +46,94 @@ class ToolError(ValueError):
 
 # ------------------------------------------------------------------ helpers
 
+def _scope(scope=None) -> str:
+    try:
+        return config.normalize_scope(scope)
+    except ValueError as exc:
+        raise ToolError("INVALID_ARGUMENT", str(exc), False) from exc
+
+
+def tasks_dir(scope=None) -> Path:
+    return config.scope_dir(config.TASKS_DIR, scope)
+
+
+def storage_dir(scope=None) -> Path:
+    return config.scope_dir(config.STORAGE, scope)
+
+
+def uploads_dir(scope=None) -> Path:
+    return config.scope_dir(config.UPLOADS, scope)
+
+
 def ensure_worker():
-    """Recover stale tasks and start the single background worker exactly once."""
+    """Recover stale tasks and start the tier-aware worker pool exactly once."""
     global _WORKER_STARTED
     with _WORKER_LOCK:
         if _WORKER_STARTED:
             return
-        for path in config.TASKS_DIR.glob("*.json"):
+        recover_scope = os.environ.get("PPTVS_RECOVER_SCOPE", "").strip()
+        for path in config.TASKS_DIR.rglob("*.json"):
             try:
                 meta = json.loads(path.read_text(encoding="utf-8-sig"))
             except Exception:
+                continue
+            if recover_scope and config.scope_of_meta(meta) != recover_scope:
                 continue
             if meta.get("state") in ("queued", "running"):
                 meta["state"] = "interrupted"
                 meta["stage"] = "已中断（服务重启）"
                 save_meta(meta)
-                write_log(meta.get("id", path.stem), "任务因服务重启被标记为中断")
-        threading.Thread(target=_worker_loop, name="pptquiz-worker", daemon=True).start()
+                write_log(
+                    meta.get("id", path.stem),
+                    "任务因服务重启被标记为中断",
+                    scope=config.scope_of_meta(meta),
+                )
+        scheduler.start_workers(_worker_loop, TASK_QUEUE)
         _WORKER_STARTED = True
 
 
-def meta_path(task_id: str) -> Path:
-    return config.TASKS_DIR / (task_id + ".json")
+def meta_path(task_id: str, scope=None) -> Path:
+    return tasks_dir(scope) / (task_id + ".json")
 
 
-def log_path(task_id: str) -> Path:
-    return config.TASKS_DIR / (task_id + ".log")
+def log_path(task_id: str, scope=None) -> Path:
+    return tasks_dir(scope) / (task_id + ".log")
 
 
-def load_meta(task_id: str) -> Optional[dict]:
+def load_meta(task_id: str, scope=None) -> Optional[dict]:
     if not UUID_RE.match(task_id or ""):
         return None
-    path = meta_path(task_id)
+    wanted = _scope(scope)
+    path = meta_path(task_id, wanted)
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        meta = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return None
+    if config.scope_of_meta(meta) != wanted:
+        return None
+    return meta
 
 
 def save_meta(meta: dict):
     meta["updated_at"] = time.time()
-    meta_path(meta["id"]).write_text(
+    path = meta_path(meta["id"], config.scope_of_meta(meta))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
 
-def write_log(task_id: str, text: str):
-    with log_path(task_id).open("a", encoding="utf-8") as handle:
+def write_log(task_id: str, text: str, scope=None):
+    path = log_path(task_id, scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
         handle.write(time.strftime("[%H:%M:%S] ") + str(text) + "\n")
 
 
-def tail_log(task_id: str, lines: int = 30) -> str:
-    path = log_path(task_id)
+def tail_log(task_id: str, lines: int = 30, scope=None) -> str:
+    path = log_path(task_id, scope)
     if not path.exists():
         return ""
     try:
@@ -140,9 +174,16 @@ def bundle_zip(task_dir: Path, stories, title: str) -> Path:
 
 # ------------------------------------------------------------------- health
 
-def health() -> dict:
+def health(scope=None) -> dict:
     return {
         "ok": True,
+        "scope": _scope(scope),
+        "isolation": "scope-namespaced",
+        "tier": config.llm_tier(),
+        "global_parallel": config.global_parallel(),
+        "tenant_parallel": config.tenant_parallel(),
+        "min_call_interval": config.min_call_interval(),
+        "scheduler": scheduler.status(),
         "edition": config.EDITION,
         "key_present": llm.credentials_ready(),
         "provider": llm.get_llm_provider().name,
@@ -156,35 +197,41 @@ def health() -> dict:
             "type": config.QUIZ_TYPE,
         },
         "queued": TASK_QUEUE.qsize(),
-        "sequential": True,
+        "sequential": config.llm_tier() == "free" and config.global_parallel() == 1,
     }
 
 
 # -------------------------------------------------------------- PPT parsing
 
-def _slides_from_upload(upload_id: str):
+def _slides_from_upload(upload_id: str, scope=None):
     if not UUID_RE.match(upload_id or ""):
         raise ToolError("INVALID_ARGUMENT", "upload_id 格式无效：%s" % upload_id, False)
-    path = config.UPLOADS / (upload_id + ".json")
+    wanted = _scope(scope)
+    path = uploads_dir(wanted) / (upload_id + ".json")
     if not path.exists():
         raise ToolError("UPLOAD_NOT_FOUND", "上传记录不存在：%s" % upload_id, False)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise ToolError("UPLOAD_UNREADABLE", "上传记录无法读取：%s" % exc, True) from exc
+    if config.scope_of_meta(payload) != wanted:
+        raise ToolError("UPLOAD_NOT_FOUND", "上传记录不存在：%s" % upload_id, False)
     slides = payload.get("slides")
     if not isinstance(slides, list) or not slides:
         raise ToolError("INVALID_FILE_FORMAT", "上传记录中没有幻灯片", False)
     return slides
 
 
-def _store_upload(name: str, raw: bytes):
+def _store_upload(name: str, raw: bytes, scope=None):
     if not raw:
         raise ToolError("INVALID_FILE_FORMAT", "文件为空，不是有效的 .pptx", False)
     if len(raw) > _MAX_UPLOAD_BYTES:
         raise ToolError("FILE_TOO_LARGE", "文件超过 40MB 上限", False)
+    wanted = _scope(scope)
     upload_id = str(uuid.uuid4())
-    path = config.UPLOADS / (upload_id + ".pptx")
+    root = uploads_dir(wanted)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / (upload_id + ".pptx")
     path.write_bytes(raw)
     try:
         slides = ppt_parser.parse_pptx(path)
@@ -205,15 +252,15 @@ def _store_upload(name: str, raw: bytes):
     if not isinstance(slides, list) or not slides:
         path.unlink(missing_ok=True)
         raise ToolError("INVALID_FILE_FORMAT", "PPT 中没有可解析的幻灯片", False)
-    (config.UPLOADS / (upload_id + ".json")).write_text(
-        json.dumps({"id": upload_id, "name": name, "slides": slides},
+    (root / (upload_id + ".json")).write_text(
+        json.dumps({"id": upload_id, "scope": wanted, "name": name, "slides": slides},
                    ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    return {"upload_id": upload_id, "name": name, "slides": slides}
+    return {"upload_id": upload_id, "scope": wanted, "name": name, "slides": slides}
 
 
-def parse_ppt_base64(name: str, data: str) -> dict:
+def parse_ppt_base64(name: str, data: str, scope=None) -> dict:
     """Decode a base64 .pptx upload, parse it, and return an upload_id."""
     name = str(name or "")
     data = str(data or "")
@@ -230,10 +277,10 @@ def parse_ppt_base64(name: str, data: str) -> dict:
             "base64 数据无法解码：%s" % exc,
             False,
         ) from exc
-    return _store_upload(name, raw)
+    return _store_upload(name, raw, scope=scope)
 
 
-def parse_ppt_path(path: str) -> dict:
+def parse_ppt_path(path: str, scope=None) -> dict:
     """Parse a local .pptx path into an upload record (stdio/local use).
 
     Reads are confined to the directories returned by config.allowed_path_roots().
@@ -241,7 +288,7 @@ def parse_ppt_path(path: str) -> dict:
     source = Path(config.host_to_container(path)).expanduser()
     if not source.is_file():
         raise ToolError("FILE_NOT_FOUND", "文件不存在或不是文件：%s" % path, False)
-    if not config.path_is_allowed(source):
+    if not config.path_is_allowed(source, scope):
         raise ToolError(
             "PATH_NOT_ALLOWED",
             "路径不在允许读取的目录内；可用 PPTVS_ALLOWED_PATHS 配置白名单：%s" % path,
@@ -257,15 +304,16 @@ def parse_ppt_path(path: str) -> dict:
         raise ToolError(
             "IO_ERROR", "读取文件失败：%s" % exc, True
         ) from exc
-    return _store_upload(source.name, raw)
+    return _store_upload(source.name, raw, scope=scope)
 
 
 # ------------------------------------------------------------------ analysis
 
-def analyze(upload_id: Optional[str] = None, slides: Optional[list] = None, focus: str = "") -> dict:
+def analyze(upload_id: Optional[str] = None, slides: Optional[list] = None,
+            focus: str = "", scope=None) -> dict:
     """Analyze slides into key points and a self-consistent story chain."""
     if not slides and upload_id:
-        slides = _slides_from_upload(upload_id)
+        slides = _slides_from_upload(upload_id, scope=scope)
     if not isinstance(slides, list) or not slides:
         raise ToolError("INVALID_ARGUMENT", "没有可分析的幻灯片，请先解析 PPT", False)
     return story_engine.analyze_slides(slides, str(focus or ""))
@@ -312,9 +360,15 @@ def _normalize_quiz_cfg(enabled, count, qtype) -> dict:
     }
 
 
-def _task_id_for_key(key: str) -> str:
-    """Derive a stable UUID from an idempotency key (no key material persisted)."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "pptquiz-generation:" + key))
+def _task_id_for_key(key: str, scope=None) -> str:
+    """Derive a stable UUID from an idempotency key (no key material persisted).
+
+    Non-default scopes are prefixed so two users cannot collide on a key.
+    The default scope keeps the original derivation for backward compatibility.
+    """
+    wanted = _scope(scope)
+    value = key if wanted == config.DEFAULT_SCOPE else wanted + ":" + key
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "pptquiz-generation:" + value))
 
 
 def start_generation(
@@ -327,6 +381,7 @@ def start_generation(
     quiz_count: int = 6,
     quiz_type: str = "mixed",
     idempotency_key: Optional[str] = None,
+    scope=None,
 ) -> dict:
     """Queue a generation task and return {"task_id": id, "idempotent": bool}.
 
@@ -337,6 +392,7 @@ def start_generation(
     clean = _clean_stories(stories)
     if aspect not in ("16:9", "9:16", "1:1"):
         aspect = "16:9"
+    wanted = _scope(scope)
     with _IDEMPOTENCY_LOCK:
         if idempotency_key is not None:
             key = str(idempotency_key).strip()
@@ -348,13 +404,14 @@ def start_generation(
                     "idempotency_key 超过 %d 字符" % _MAX_IDEMPOTENCY_KEY,
                     False,
                 )
-            task_id = _task_id_for_key(key)
-            if load_meta(task_id) is not None:
-                return {"task_id": task_id, "idempotent": True}
+            task_id = _task_id_for_key(key, wanted)
+            if load_meta(task_id, wanted) is not None:
+                return {"task_id": task_id, "scope": wanted, "idempotent": True}
         else:
             task_id = str(uuid.uuid4())
         meta = {
             "id": task_id,
+            "scope": wanted,
             "title": str(title or "PPT 视频演讲").strip()[:80] or "PPT 视频演讲",
             "aspect": aspect,
             "slide_count": max(0, int(slide_count or 0)),
@@ -368,35 +425,36 @@ def start_generation(
         }
         save_meta(meta)
         ensure_worker()
-        TASK_QUEUE.put(task_id)
-        return {"task_id": task_id, "idempotent": False}
+        TASK_QUEUE.put((task_id, wanted))
+        return {"task_id": task_id, "scope": wanted, "idempotent": False}
 
 
-def _worker_loop():
-    while True:
-        task_id = TASK_QUEUE.get()
-        try:
-            _run_task(task_id)
-        except Exception as exc:
-            meta = load_meta(task_id)
-            if meta:
-                meta["state"] = "failed"
-                meta["error"] = "worker: %s" % str(exc)[:300]
-                save_meta(meta)
-        finally:
-            TASK_QUEUE.task_done()
+def _worker_loop(task_id: str, scope: str):
+    try:
+        _run_task(task_id, scope)
+    except Exception as exc:
+        meta = load_meta(task_id, scope)
+        if meta:
+            meta["state"] = "failed"
+            meta["error"] = "worker: %s" % str(exc)[:300]
+            save_meta(meta)
 
 
-def _run_task(task_id: str):
-    meta = load_meta(task_id)
+def _run_task(task_id: str, scope=None):
+    wanted = _scope(scope)
+    meta = load_meta(task_id, wanted)
     if not meta:
         return
+
+    def _log(text):
+        write_log(task_id, text, scope=wanted)
+
     meta["state"] = "running"
     meta["stage"] = "准备中"
     save_meta(meta)
-    write_log(task_id, "任务开始，故事数 %d（脚本与视频严格逐个串行）" % len(meta.get("stories") or []))
+    _log("任务开始，故事数 %d（脚本与视频严格逐个串行）" % len(meta.get("stories") or []))
 
-    task_dir = config.STORAGE / task_id
+    task_dir = storage_dir(wanted) / task_id
     task_dir.mkdir(parents=True, exist_ok=True)
     stories = meta.get("stories") or []
     analysis = meta.get("analysis") or {}
@@ -412,7 +470,7 @@ def _run_task(task_id: str):
             meta["story_index"] = index
             meta["stage"] = "故事 %d/%d：生成口播脚本" % (index, len(stories))
             save_meta(meta)
-            write_log(task_id, "故事 %d/%d [%s] 生成脚本" % (
+            _log("故事 %d/%d [%s] 生成脚本" % (
                 index, len(stories), story.get("title", "")))
             script_data = story_engine.write_story_script(
                 story, analysis, point_text_for(analysis, story.get("point_ids"))
@@ -434,7 +492,7 @@ def _run_task(task_id: str):
                 "--out", str(out),
                 "--ffmpeg", str(config.ffmpeg_path()),
             ]
-            with log_path(task_id).open("a", encoding="utf-8") as handle:
+            with log_path(task_id, wanted).open("a", encoding="utf-8") as handle:
                 handle.write("----- scene engine story %d -----\n" % index)
                 handle.flush()
                 proc = subprocess.Popen(
@@ -446,7 +504,7 @@ def _run_task(task_id: str):
                 raise RuntimeError("故事 %d 视频生成失败，退出码 %d" % (index, rc))
             story["video_file"] = out.name
             save_meta(meta)
-            write_log(task_id, "故事 %d/%d 视频完成：%s" % (index, len(stories), out.name))
+            _log("故事 %d/%d 视频完成：%s" % (index, len(stories), out.name))
 
         quiz_cfg = meta.get("quiz") or {}
         if quiz_cfg.get("enabled", config.QUIZ_ENABLED):
@@ -460,12 +518,12 @@ def _run_task(task_id: str):
             )
             meta["quiz_result"] = quiz
             save_meta(meta)
-            write_log(task_id, "考核题生成完成：%d 题（%s）" % (
+            _log("考核题生成完成：%d 题（%s）" % (
                 quiz.get("count", 0), quiz.get("source", "")))
         else:
             meta["quiz_result"] = {"questions": [], "source": "disabled", "count": 0}
             save_meta(meta)
-            write_log(task_id, "考核评价已关闭，跳过出题")
+            _log("考核评价已关闭，跳过出题")
 
         meta["stage"] = "合成演讲 HTML"
         save_meta(meta)
@@ -476,23 +534,24 @@ def _run_task(task_id: str):
         meta["stage"] = "已完成：%d 个故事视频" % len(stories)
         meta["story_index"] = len(stories)
         save_meta(meta)
-        write_log(task_id, "任务完成：presentation.html + %d 个 mp4" % len(stories))
+        _log("任务完成：presentation.html + %d 个 mp4" % len(stories))
     except Exception as exc:
         meta["state"] = "failed"
         meta["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
         meta["stage"] = "失败：" + meta["error"][:90]
         save_meta(meta)
-        write_log(task_id, "任务失败：" + meta["error"])
+        _log("任务失败：" + meta["error"])
 
 
 # ------------------------------------------------------------ status / files
 
-def get_status(task_id: str) -> dict:
+def get_status(task_id: str, scope=None) -> dict:
     """Return task state, stage, progress, quiz result, videos and log tail."""
-    meta = load_meta(task_id)
+    wanted = _scope(scope)
+    meta = load_meta(task_id, wanted)
     if not meta:
         raise ToolError("TASK_NOT_FOUND", "任务不存在：%s" % task_id, False)
-    task_dir = config.STORAGE / task_id
+    task_dir = storage_dir(wanted) / task_id
     videos = []
     for story in meta.get("stories") or []:
         name = story.get("video_file", "")
@@ -505,6 +564,7 @@ def get_status(task_id: str) -> dict:
             })
     return {
         "id": meta["id"],
+        "scope": wanted,
         "state": meta.get("state"),
         "stage": meta.get("stage", ""),
         "error": meta.get("error", ""),
@@ -517,18 +577,21 @@ def get_status(task_id: str) -> dict:
         "queued": TASK_QUEUE.qsize(),
         "created_at": meta.get("created_at", 0),
         "updated_at": meta.get("updated_at", 0),
-        "log": tail_log(task_id),
+        "log": tail_log(task_id, scope=wanted),
     }
 
 
-def list_tasks() -> dict:
-    """List known tasks, newest first."""
+def list_tasks(scope=None) -> dict:
+    """List known tasks of one scope, newest first."""
+    wanted = _scope(scope)
     items = []
-    for path in sorted(config.TASKS_DIR.glob("*.json"),
+    for path in sorted(tasks_dir(wanted).glob("*.json"),
                        key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             meta = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
+            continue
+        if config.scope_of_meta(meta) != wanted:
             continue
         items.append({
             "id": meta.get("id", path.stem),
@@ -538,29 +601,32 @@ def list_tasks() -> dict:
             "story_count": len(meta.get("stories") or []),
             "created_at": meta.get("created_at", 0),
         })
-    return {"tasks": items, "queued": TASK_QUEUE.qsize()}
+    return {"scope": wanted, "tasks": items, "queued": TASK_QUEUE.qsize()}
 
 
-def list_artifacts(state: Optional[str] = None) -> dict:
-    """List artifacts of all known tasks with host paths for preview/download.
+def list_artifacts(state: Optional[str] = None, scope=None) -> dict:
+    """List artifacts of one scope with host paths for preview/download.
 
     Unlike list_tasks (metadata only), this scans the actual storage directory,
     so it answers "which generated files exist and where do I open them".
     Optional state filter: done | failed | interrupted | queued | running.
     """
-    wanted = (state or "").strip().lower() or None
+    wanted = _scope(scope)
+    state_filter = (state or "").strip().lower() or None
     tasks = []
-    for path in sorted(config.TASKS_DIR.glob("*.json"),
+    for path in sorted(tasks_dir(wanted).glob("*.json"),
                        key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             meta = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             continue
+        if config.scope_of_meta(meta) != wanted:
+            continue
         task_state = meta.get("state", "")
-        if wanted and task_state != wanted:
+        if state_filter and task_state != state_filter:
             continue
         task_id = meta.get("id", path.stem)
-        task_dir = config.STORAGE / task_id
+        task_dir = storage_dir(wanted) / task_id
         artifacts = []
         if task_dir.is_dir():
             for f in sorted(task_dir.rglob("*")):
@@ -572,7 +638,7 @@ def list_artifacts(state: Optional[str] = None) -> dict:
                     "path": str(f),
                     "host_path": config.container_to_host(f),
                 })
-        log_file = log_path(task_id)
+        log_file = log_path(task_id, wanted)
         if log_file.exists():
             artifacts.append({
                 "name": log_file.name,
@@ -589,18 +655,21 @@ def list_artifacts(state: Optional[str] = None) -> dict:
             "artifacts": artifacts,
         })
     return {
+        "scope": wanted,
         "tasks": tasks,
         "total_artifacts": sum(t["artifact_count"] for t in tasks),
         "host_storage": config.HOST_STORAGE,
     }
 
 
-def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False) -> dict:
+def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False,
+                 scope=None) -> dict:
     """Locate a generated artifact. kind: zip|html|quiz|meta|log|mp4|mp4:1."""
-    meta = load_meta(task_id)
+    wanted = _scope(scope)
+    meta = load_meta(task_id, wanted)
     if not meta:
         raise ToolError("TASK_NOT_FOUND", "任务不存在：%s" % task_id, False)
-    task_dir = config.STORAGE / task_id
+    task_dir = storage_dir(wanted) / task_id
     kind = (kind or "zip").lower()
     mime = "application/octet-stream"
 
@@ -612,13 +681,13 @@ def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False) -> di
         path = task_dir / name
         mime = "text/html; charset=utf-8"
     elif kind == "quiz":
-        path = meta_path(task_id)
+        path = meta_path(task_id, wanted)
         mime = "application/json"
     elif kind == "meta":
-        path = meta_path(task_id)
+        path = meta_path(task_id, wanted)
         mime = "application/json"
     elif kind == "log":
-        path = log_path(task_id)
+        path = log_path(task_id, wanted)
         mime = "text/plain; charset=utf-8"
     elif kind.startswith("mp4"):
         index = 1
@@ -638,6 +707,7 @@ def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False) -> di
 
     result = {
         "task_id": task_id,
+        "scope": wanted,
         "kind": kind,
         "path": str(path),
         "host_path": config.container_to_host(path),
@@ -655,21 +725,23 @@ def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False) -> di
     return result
 
 
-def get_quiz(task_id: str) -> dict:
+def get_quiz(task_id: str, scope=None) -> dict:
     """Return the generated quiz (questions, answers, explanations)."""
-    meta = load_meta(task_id)
+    wanted = _scope(scope)
+    meta = load_meta(task_id, wanted)
     if not meta:
         raise ToolError("TASK_NOT_FOUND", "任务不存在：%s" % task_id, False)
     return meta.get("quiz_result") or {}
 
 
-def wait_for_task(task_id: str, timeout: float = 120.0, interval: float = 2.0) -> dict:
+def wait_for_task(task_id: str, timeout: float = 120.0, interval: float = 2.0,
+                  scope=None) -> dict:
     """Poll until the task reaches a terminal state or timeout (max 120s)."""
     timeout = max(0.0, min(300.0, float(timeout)))
     interval = max(0.5, min(10.0, float(interval)))
     deadline = time.time() + timeout
     while True:
-        status = get_status(task_id)
+        status = get_status(task_id, scope=scope)
         if status.get("state") in ("done", "failed", "interrupted"):
             return status
         if time.time() >= deadline:

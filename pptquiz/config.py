@@ -4,6 +4,7 @@
 All paths are resolved relative to this new repository. No dependency on the
 original ppt-training-video-quiz web application folder.
 """
+import hashlib
 import os
 import re
 import shutil
@@ -48,6 +49,55 @@ def env_int(name, default):
         return default
 
 
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Scope isolation
+# ---------------------------------------------------------------------------
+# MCP stdio carries no user identity, so callers pass `scope` explicitly on
+# every tool. DEFAULT_SCOPE keeps the original root directories, which means
+# historical tasks stay readable without a migration.
+DEFAULT_SCOPE = (os.environ.get("PPTVS_DEFAULT_SCOPE", "default").strip() or "default")
+_SCOPE_RE = re.compile(r"^(?=.*[A-Za-z0-9])[A-Za-z0-9_.@:-]{1,128}$")
+
+
+def normalize_scope(scope=None) -> str:
+    raw = str(scope if scope is not None else DEFAULT_SCOPE).strip()
+    if not raw:
+        raw = DEFAULT_SCOPE
+    if not _SCOPE_RE.match(raw):
+        raise ValueError(
+            "scope 只能包含字母、数字、_.@:-，长度 1-128：%r" % raw
+        )
+    return raw
+
+
+def scope_key(scope=None) -> str:
+    """Stable, filesystem-safe directory key for a scope."""
+    return hashlib.sha256(normalize_scope(scope).encode("utf-8")).hexdigest()[:16]
+
+
+def scope_dir(base, scope=None):
+    """Per-scope subdirectory of *base*; default scope uses the root itself."""
+    name = normalize_scope(scope)
+    if name == DEFAULT_SCOPE:
+        return Path(base)
+    return Path(base) / ("s-" + scope_key(name))
+
+
+def scope_of_meta(meta) -> str:
+    """Legacy metadata (no scope field) belongs to DEFAULT_SCOPE."""
+    try:
+        return normalize_scope((meta or {}).get("scope") or DEFAULT_SCOPE)
+    except ValueError:
+        return DEFAULT_SCOPE
+
+
 EDITION = "mcp-training-quiz"
 VOICE = os.environ.get("PPTVS_VOICE", "zh-CN-XiaoxiaoNeural")
 
@@ -67,6 +117,36 @@ QUIZ_COUNT = max(1, min(30, env_int("PPTVS_QUIZ_COUNT", 6)))
 QUIZ_TYPE = os.environ.get("PPTVS_QUIZ_TYPE", "mixed").strip().lower()
 if QUIZ_TYPE not in ("single", "multiple", "mixed"):
     QUIZ_TYPE = "mixed"
+
+
+# ---------------------------------------------------------------------------
+# Tier-aware scheduling
+# ---------------------------------------------------------------------------
+# free: one task at a time, forced gap between LLM calls and between tasks.
+# paid: N tasks at a time, no forced gap; per-scope quota still applies.
+def llm_tier() -> str:
+    tier = os.environ.get("PPTVS_LLM_TIER", "free").strip().lower()
+    return tier if tier in ("free", "paid") else "free"
+
+
+def min_call_interval() -> float:
+    default = 1.5 if llm_tier() == "free" else 0.0
+    return max(0.0, min(60.0, env_float("PPTVS_MIN_CALL_INTERVAL", default)))
+
+
+def global_parallel() -> int:
+    default = 1 if llm_tier() == "free" else 4
+    return max(1, min(32, env_int("PPTVS_MAX_PARALLEL", default)))
+
+
+def tenant_parallel() -> int:
+    default = 1 if llm_tier() == "free" else 2
+    return max(1, min(global_parallel(), env_int("PPTVS_TENANT_MAX_PARALLEL", default)))
+
+
+def task_gap_seconds() -> float:
+    """Gap between task starts in free mode (minimum one interval)."""
+    return min_call_interval() if llm_tier() == "free" else 0.0
 
 
 def get_key():
@@ -110,11 +190,12 @@ def ffmpeg_available():
     return path.is_file() or bool(shutil.which("ffmpeg"))
 
 
-def allowed_path_roots():
+def allowed_path_roots(scope=None):
     """Directories that parse_ppt_from_path may read from.
 
     Default is the repo root and the user's home. Override with a semicolon
-    separated list in PPTVS_ALLOWED_PATHS so deployments can narrow or widen it.
+    separated list in PPTVS_ALLOWED_PATHS. PPTVS_SCOPE_PATHS can narrow roots
+    per scope using `scope=path1;path2|other=path3`.
     """
     raw = os.environ.get("PPTVS_ALLOWED_PATHS", "").strip()
     roots = [ROOT, Path.home()]
@@ -123,22 +204,36 @@ def allowed_path_roots():
             part = part.strip()
             if part:
                 roots.append(Path(part).expanduser())
+    if scope is not None:
+        wanted = normalize_scope(scope)
+        for group in os.environ.get("PPTVS_SCOPE_PATHS", "").split("|"):
+            if "=" not in group:
+                continue
+            name, paths = group.split("=", 1)
+            if name.strip() != wanted:
+                continue
+            for part in re.split(r"[;,]", paths):
+                part = part.strip()
+                if part:
+                    roots.append(Path(part).expanduser())
     result = []
     for root in roots:
         try:
-            result.append(root.resolve())
+            resolved = root.resolve()
+            if resolved not in result:
+                result.append(resolved)
         except OSError:
             continue
     return result
 
 
-def path_is_allowed(path) -> bool:
+def path_is_allowed(path, scope=None) -> bool:
     """True when *path* resolves to a file inside one of the allowed roots."""
     try:
         resolved = Path(path).expanduser().resolve()
     except OSError:
         return False
-    for root in allowed_path_roots():
+    for root in allowed_path_roots(scope):
         try:
             resolved.relative_to(root)
             return True
@@ -198,9 +293,15 @@ def host_to_container(path) -> str:
     return str(path)
 
 
-def describe_paths() -> dict:
+def describe_paths(scope=None) -> dict:
     """Return the path mapping so an agent can decide how to pass files."""
     return {
+        "scope": normalize_scope(scope),
+        "default_scope": DEFAULT_SCOPE,
+        "tier": llm_tier(),
+        "global_parallel": global_parallel(),
+        "tenant_parallel": tenant_parallel(),
+        "min_call_interval": min_call_interval(),
         "mode": "docker" if HOST_SHARE or HOST_STORAGE else "native",
         "host_share": HOST_SHARE,
         "host_storage": HOST_STORAGE,
@@ -208,11 +309,13 @@ def describe_paths() -> dict:
         "container_ppt": CONTAINER_PPT,
         "container_storage": CONTAINER_STORAGE,
         "container_tasks": CONTAINER_TASKS,
-        "allowed_roots": [str(r) for r in allowed_path_roots()],
+        "allowed_roots": [str(r) for r in allowed_path_roots(scope)],
         "hint": (
             "Docker 模式：先把宿主 PPT 放到 host_share 目录，再传 "
             "container_ppt/文件名；产物用 get_artifact 的 host_path 在宿主打开。"
+            "同一会话的所有工具必须传同一个 scope。"
             if HOST_SHARE or HOST_STORAGE else
             "原生模式：直接传宿主绝对路径；产物路径已在宿主，可直接打开。"
+            "同一会话的所有工具必须传同一个 scope。"
         ),
     }
