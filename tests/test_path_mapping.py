@@ -11,7 +11,7 @@ class PathMappingTest(unittest.TestCase):
     def setUp(self):
         self._old = {
             k: os.environ.get(k)
-            for k in ("PPTVS_HOST_SHARE", "PPTVS_HOST_STORAGE")
+            for k in ("PPTVS_HOST_SHARE", "PPTVS_HOST_STORAGE", "PPTVS_HOST_TASKS")
         }
 
     def tearDown(self):
@@ -22,8 +22,9 @@ class PathMappingTest(unittest.TestCase):
                 os.environ[k] = v
         importlib.reload(config)
 
-    def _set(self, share, storage):
-        for k, v in (("PPTVS_HOST_SHARE", share), ("PPTVS_HOST_STORAGE", storage)):
+    def _set(self, share, storage, tasks=None):
+        for k, v in (("PPTVS_HOST_SHARE", share), ("PPTVS_HOST_STORAGE", storage),
+                     ("PPTVS_HOST_TASKS", tasks)):
             if v is None:
                 os.environ.pop(k, None)
             else:
@@ -61,11 +62,25 @@ class PathMappingTest(unittest.TestCase):
         self.assertEqual(info["mode"], "native")
         self.assertEqual(config.container_to_host("/app/storage/a/x"), "/app/storage/a/x")
 
+    def test_container_task_meta_maps_to_host_tasks(self):
+        self._set("D:/ppt-mcp-share", "D:/ppt-mcp-share/storage",
+                  "D:/ppt-mcp-share/tasks")
+        host = config.container_to_host("/app/tasks/abc.json")
+        self.assertEqual(host, "D:/ppt-mcp-share/tasks/abc.json")
+
+    def test_host_tasks_maps_back_to_container(self):
+        self._set("D:/ppt-mcp-share", "D:/ppt-mcp-share/storage",
+                  "D:/ppt-mcp-share/tasks")
+        container = config.host_to_container("D:/ppt-mcp-share/tasks/abc.log")
+        self.assertEqual(container, "/app/tasks/abc.log")
+
     def test_docker_mode_describes_mount(self):
-        self._set("D:/ppt-mcp-share", "D:/ppt-mcp-share/storage")
+        self._set("D:/ppt-mcp-share", "D:/ppt-mcp-share/storage",
+                  "D:/ppt-mcp-share/tasks")
         info = config.describe_paths()
         self.assertEqual(info["mode"], "docker")
         self.assertEqual(info["host_share"], "D:/ppt-mcp-share")
+        self.assertEqual(info["host_tasks"], "D:/ppt-mcp-share/tasks")
         self.assertIn("get_artifact", info["hint"])
 
 

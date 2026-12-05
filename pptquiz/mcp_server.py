@@ -144,6 +144,13 @@ def list_tasks() -> dict[str, Any]:
 
 @mcp.tool()
 @envelope
+def list_artifacts(state: Optional[str] = None) -> dict[str, Any]:
+    """列出所有任务实际存在的生成物及宿主路径，可按 state 过滤；用于找回历史产物。"""
+    return service.list_artifacts(state=state)
+
+
+@mcp.tool()
+@envelope
 def wait_for_task(
     task_id: str,
     timeout: float = 120.0,

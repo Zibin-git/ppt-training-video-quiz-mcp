@@ -541,6 +541,60 @@ def list_tasks() -> dict:
     return {"tasks": items, "queued": TASK_QUEUE.qsize()}
 
 
+def list_artifacts(state: Optional[str] = None) -> dict:
+    """List artifacts of all known tasks with host paths for preview/download.
+
+    Unlike list_tasks (metadata only), this scans the actual storage directory,
+    so it answers "which generated files exist and where do I open them".
+    Optional state filter: done | failed | interrupted | queued | running.
+    """
+    wanted = (state or "").strip().lower() or None
+    tasks = []
+    for path in sorted(config.TASKS_DIR.glob("*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        task_state = meta.get("state", "")
+        if wanted and task_state != wanted:
+            continue
+        task_id = meta.get("id", path.stem)
+        task_dir = config.STORAGE / task_id
+        artifacts = []
+        if task_dir.is_dir():
+            for f in sorted(task_dir.rglob("*")):
+                if not f.is_file():
+                    continue
+                artifacts.append({
+                    "name": f.name,
+                    "size": f.stat().st_size,
+                    "path": str(f),
+                    "host_path": config.container_to_host(f),
+                })
+        log_file = log_path(task_id)
+        if log_file.exists():
+            artifacts.append({
+                "name": log_file.name,
+                "size": log_file.stat().st_size,
+                "path": str(log_file),
+                "host_path": config.container_to_host(log_file),
+            })
+        tasks.append({
+            "id": task_id,
+            "title": meta.get("title", ""),
+            "state": task_state,
+            "created_at": meta.get("created_at", 0),
+            "artifact_count": len(artifacts),
+            "artifacts": artifacts,
+        })
+    return {
+        "tasks": tasks,
+        "total_artifacts": sum(t["artifact_count"] for t in tasks),
+        "host_storage": config.HOST_STORAGE,
+    }
+
+
 def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False) -> dict:
     """Locate a generated artifact. kind: zip|html|quiz|meta|log|mp4|mp4:1."""
     meta = load_meta(task_id)

@@ -85,7 +85,8 @@ docker build -t pptquiz-mcp:latest .
 - **密钥用 `--env-file`**，文件在仓库外（含 `ZHIPU_API_KEY=...`），不进镜像、不进 Git。`-e ZHIPU_API_KEY` 在 MCP 客户端拉起子进程时不会继承宿主环境变量，因此不可用。
 - **路径映射**：宿主 `D:\Users\Hezb\WorkBuddy\ppt-mcp-share` 挂到容器 `/ppt`（只读）。调用 `parse_ppt_from_path` 既可传容器路径 `/ppt/xxx.pptx`，也可直接传**宿主绝对路径**（如 `D:/Users/Hezb/WorkBuddy/ppt-mcp-share/xxx.pptx`），服务端通过 `PPTVS_HOST_SHARE` 自动映射。容器的 `/app/storage` 挂到宿主 `ppt-mcp-share/storage`，任务与产物落在宿主目录，容器 `--rm` 后不丢失。
 - **产物演示/下载**：`get_artifact` 返回里同时给出 `path`（容器路径）和 `host_path`（Windows 可打开路径）。用 `host_path` 在 WorkBuddy 中预览或下载 HTML / zip / mp4。
-- 先调用 `describe_paths` 可让 agent 自己拿到当前是 docker 还是 native 模式、共享目录和映射规则。
+- **历史产物持久化与检索**：容器 `--rm` 不丢数据，靠三个宿主挂载卷——`ppt-mcp-share`（输入 PPT，挂 `/ppt`）、`ppt-mcp-share/storage`（产物，挂 `/app/storage`）、`ppt-mcp-share/tasks`（任务元数据与日志，挂 `/app/tasks`）。三者缺一都会导致"文件存了但找不到"。`list_artifacts` 扫描真实文件并返回每个产物的 `host_path`，可在会话任意时刻按 state 过滤找回历史生成物；已验证新容器启动后仍可检索。`get_artifact` 的 meta/log 走 `/app/tasks` 映射，产物走 `/app/storage` 映射。
+- 先调用 `describe_paths` 可让 agent 自己拿到当前是 docker 还是 native 模式、三个共享目录和映射规则。
 - 修改 `mcp.json` 后需要在 WorkBuddy 连接器界面重新 Trust，或重启 WorkBuddy 才会加载新配置。注意：不重启时当前会话仍是旧进程。
 
 容器化自检（真实 MCP stdio 客户端经 `docker run -i`）：
@@ -119,7 +120,8 @@ docker build -t pptquiz-mcp:latest .
 | `analyze_slides` | 生成 key_points 和故事链 |
 | `start_generation` | 提交异步生成任务，返回 `task_id` |
 | `get_task_status` | 查询进度、日志、视频列表、考核题 |
-| `list_tasks` | 列出任务 |
+| `list_tasks` | 列出任务（仅元数据） |
+| `list_artifacts` | 列出所有任务实际存在的生成物及宿主路径，可按 state 过滤 |
 | `wait_for_task` | 等待任务进入终态 |
 | `get_quiz` | 返回考核题 |
 | `get_artifact` | 定位 zip / html / quiz / mp4 等产物 |
@@ -156,7 +158,7 @@ start_generation(..., idempotency_key="ppt-v1-2026") → {"task_id": "...", "ide
 - 任务日志：`tasks/<task_id>.log`
 - 产物：`storage/<task_id>/`（视频、`presentation.html`、`presentation_bundle.zip`）
 
-这些目录都已在 `.gitignore` 中。
+这些目录都已在 `.gitignore` 中。Docker 模式下它们分别位于宿主 `ppt-mcp-share/tasks` 和 `ppt-mcp-share/storage`，跨容器重启保留；在 chat 中用 `list_artifacts` 即可找回任意历史任务的产物。
 
 ## 状态
 

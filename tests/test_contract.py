@@ -15,6 +15,7 @@ EXPECTED_TOOLS = {
     "start_generation",
     "get_task_status",
     "list_tasks",
+    "list_artifacts",
     "wait_for_task",
     "get_quiz",
     "get_artifact",

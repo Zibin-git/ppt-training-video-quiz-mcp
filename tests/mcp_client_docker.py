@@ -28,8 +28,10 @@ async def main():
             "--env-file", "C:/Users/hezb/.workbuddy/secrets/pptvs.env",
             "-e", "PPTVS_HOST_SHARE=%s" % ROOT.joinpath("..", "ppt-mcp-share").resolve().as_posix(),
             "-e", "PPTVS_HOST_STORAGE=%s" % ROOT.joinpath("..", "ppt-mcp-share", "storage").resolve().as_posix(),
+            "-e", "PPTVS_HOST_TASKS=%s" % ROOT.joinpath("..", "ppt-mcp-share", "tasks").resolve().as_posix(),
             "-v", "%s:/ppt:ro" % PPT_DIR.as_posix(),
             "-v", "%s:/app/storage" % STORAGE_DIR.as_posix(),
+            "-v", "%s:/app/tasks" % ROOT.joinpath("..", "ppt-mcp-share", "tasks").resolve().as_posix(),
             IMAGE,
         ],
         cwd=str(ROOT),
@@ -52,6 +54,15 @@ async def main():
             print("paths:", json.dumps(pdata, ensure_ascii=False))
             if pdata.get("data", {}).get("mode") != "docker":
                 raise SystemExit("describe_paths did not report docker mode")
+            if not pdata.get("data", {}).get("host_tasks"):
+                raise SystemExit("describe_paths missing host_tasks")
+
+            artifacts = await session.call_tool("list_artifacts", {})
+            adata = json.loads(artifacts.content[0].text)
+            print("list_artifacts:", adata.get("ok"), "tasks=",
+                  len(adata.get("data", {}).get("tasks", [])))
+            if not adata.get("ok"):
+                raise SystemExit("list_artifacts failed")
 
             sample = "/ppt/sample_presentation.pptx"
             parsed = await session.call_tool("parse_ppt_from_path", {"path": sample})

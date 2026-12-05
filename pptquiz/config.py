@@ -156,10 +156,12 @@ def path_is_allowed(path) -> bool:
 # They are empty for native-Python mode, where paths are already host paths.
 HOST_SHARE = os.environ.get("PPTVS_HOST_SHARE", "").strip().rstrip("/\\")
 HOST_STORAGE = os.environ.get("PPTVS_HOST_STORAGE", "").strip().rstrip("/\\")
+HOST_TASKS = os.environ.get("PPTVS_HOST_TASKS", "").strip().rstrip("/\\")
 CONTAINER_PPT = "/ppt"
-# Fixed mount point inside the image. Do not derive from STORAGE: in native
-# Windows mode STORAGE is a Windows path, not the container mount point.
+# Fixed mount points inside the image. Do not derive from STORAGE / TASKS_DIR:
+# in native Windows mode those are Windows paths, not container mount points.
 CONTAINER_STORAGE = "/app/storage"
+CONTAINER_TASKS = "/app/tasks"
 
 
 def container_to_host(path) -> str:
@@ -167,6 +169,8 @@ def container_to_host(path) -> str:
     raw = str(path or "").replace("\\", "/")
     if HOST_STORAGE and raw.startswith(CONTAINER_STORAGE):
         return HOST_STORAGE + raw[len(CONTAINER_STORAGE):]
+    if HOST_TASKS and raw.startswith(CONTAINER_TASKS):
+        return HOST_TASKS + raw[len(CONTAINER_TASKS):]
     if HOST_SHARE and raw.startswith(CONTAINER_PPT + "/"):
         return HOST_SHARE + raw[len(CONTAINER_PPT):]
     return str(path)
@@ -183,6 +187,10 @@ def host_to_container(path) -> str:
         base = HOST_STORAGE.replace("\\", "/").rstrip("/")
         if raw.lower().startswith(base.lower() + "/"):
             return CONTAINER_STORAGE + raw[len(base):]
+    if HOST_TASKS:
+        base = HOST_TASKS.replace("\\", "/").rstrip("/")
+        if raw.lower().startswith(base.lower() + "/"):
+            return CONTAINER_TASKS + raw[len(base):]
     if HOST_SHARE:
         base = HOST_SHARE.replace("\\", "/").rstrip("/")
         if raw.lower().startswith(base.lower() + "/"):
@@ -196,8 +204,10 @@ def describe_paths() -> dict:
         "mode": "docker" if HOST_SHARE or HOST_STORAGE else "native",
         "host_share": HOST_SHARE,
         "host_storage": HOST_STORAGE,
+        "host_tasks": HOST_TASKS,
         "container_ppt": CONTAINER_PPT,
         "container_storage": CONTAINER_STORAGE,
+        "container_tasks": CONTAINER_TASKS,
         "allowed_roots": [str(r) for r in allowed_path_roots()],
         "hint": (
             "Docker 模式：先把宿主 PPT 放到 host_share 目录，再传 "
