@@ -8,6 +8,7 @@
 - 集群已有 Ingress Controller（nginx）和 cert-manager。
 - 有一个可控域名，例如 `mcp.example.com`，并把 A 记录指向 Ingress 的外部 IP。
 - 镜像由 GitHub Actions 推送到 GHCR：`ghcr.io/zibin-git/ppt-training-video-quiz-mcp:latest`（多架构）。
+- 合并 main 后 CI 会把镜像 tag 改成完整 commit SHA 并提交；Argo CD 据此滚动更新，不要手动改回 `latest`。
 - 完整交付链、Argo CD、统一 Web 导航与 Dashboard 入口见 [`docs/deployment-web.md`](../../docs/deployment-web.md)。
 
 ## 部署步骤（PowerShell）

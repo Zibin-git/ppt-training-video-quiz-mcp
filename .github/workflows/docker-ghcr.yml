@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
@@ -56,7 +56,27 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            ${{ env.IMAGE }}:${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Argo CD watches Git, not the registry. Pin the immutable commit SHA
+      # into the manifest so the Git change triggers a real rollout.
+      - name: Pin image tag in K8s manifest
+        if: github.ref == 'refs/heads/main'
+        run: |
+          sed -i "s|image: ghcr.io/zibin-git/ppt-training-video-quiz-mcp:.*|image: ghcr.io/zibin-git/ppt-training-video-quiz-mcp:${{ github.sha }}|" deploy/k8s/20-deployment-service.yaml
+
+      - name: Commit manifest update
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deploy/k8s/20-deployment-service.yaml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: roll pptquiz image to ${{ github.sha }}"
+            git push
+          fi

@@ -32,7 +32,7 @@ pptquiz/service.py        ← 任务队列 / 状态 / 产物
 
 ## 交付链与统一 Web 入口
 
-制品库用 **GHCR**：`push main` 触发 GitHub Actions 构建 `linux/amd64 + linux/arm64` 镜像并推送。Argo CD 监听本仓库 `deploy/k8s` 做 GitOps；K8s 用 streamable-http 对外服务。
+制品库用 **GHCR**：`push main` 触发 GitHub Actions 构建 `linux/amd64 + linux/arm64` 镜像并推送。CI 会把完整 commit SHA 写回 K8s manifest 并提交，Argo CD 监听本仓库 `deploy/k8s` 的 Git 变化做 GitOps 滚动更新；K8s 用 streamable-http 对外服务。新建分支 / PR 本身不触发部署。
 
 所有 Web 入口共用同一域名，用路径区分：
 

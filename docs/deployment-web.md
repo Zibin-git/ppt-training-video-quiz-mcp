@@ -38,7 +38,22 @@ K8s 集群（namespace pptquiz）
 | `/dashboard` | Kubernetes Dashboard | 安装 Dashboard + 应用 `70-dashboard-ingress.yaml` |
 | GHCR 网页 | 镜像版本与摘要：`https://github.com/Zibin-git?tab=packages` | Actions 首次推送成功 |
 
-## 三、一次性准备步骤（Windows PowerShell）
+## 三、PR 合并到 main 后自动发生什么
+
+只承诺 **main 合并**这一条链路：
+
+1. `push main` 触发 `.github/workflows/docker-ghcr.yml`；
+2. 构建 `linux/amd64 + linux/arm64` 镜像，同时打上 `latest` 和**完整 commit SHA** 两个 tag，推到 GHCR；
+3. CI 把 `deploy/k8s/20-deployment-service.yaml` 里的镜像 tag 改成这次的完整 SHA，并以 `github-actions[bot]` 身份提交回 main；
+4. Argo CD 看到 Git 里 manifest 变了，自动同步并滚动更新 Pod。
+
+关键点：Argo CD 盯的是 **Git 变化**，不是镜像仓库变化。所以必须把 SHA 写回 manifest——只推一个内容不同但 tag 同为 `latest` 的镜像，Argo CD 不会触发滚动更新。
+
+`GITHUB_TOKEN` 触发的提交不会再触发一次 workflow，所以不会形成死循环。仓库设置里需把 Actions 的 Workflow permissions 设为 **Read and write**，否则第 3 步 push 会被拒。
+
+新建分支 / PR 本身**不会**构建镜像，也不会部署预览环境；只有合并到 main 才会。
+
+## 四、一次性准备步骤（Windows PowerShell）
 
 ### 1. 生成 PAT 并推送代码
 
@@ -126,7 +141,7 @@ kubectl -n kubernetes-dashboard create token dashboard-view
 
 若你的 Dashboard 版本不支持子路径，去掉 `--base-href` 相关设置，改用独立域名；不影响 MCP 主链路。
 
-## 四、插件地址
+## 五、插件地址
 
 两种模式共用同一套工具，区别只在传输：
 
@@ -140,7 +155,7 @@ kubectl -n kubernetes-dashboard create token dashboard-view
 
 DNS rebinding 白名单已由 `PPTVS_HTTP_ALLOWED_HOSTS` 处理；漏配会返回 HTTP 421。
 
-## 五、常见坑
+## 六、常见坑
 
 | 现象 | 原因 / 处理 |
 |---|---|
