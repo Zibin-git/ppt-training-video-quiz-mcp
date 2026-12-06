@@ -7,7 +7,8 @@
 
 - 集群已有 Ingress Controller（nginx）和 cert-manager。
 - 有一个可控域名，例如 `mcp.example.com`，并把 A 记录指向 Ingress 的外部 IP。
-- 镜像已推送到 `registry.example.com/pptquiz:1.0.0`（或改成你的地址）。
+- 镜像由 GitHub Actions 推送到 GHCR：`ghcr.io/zibin-git/ppt-training-video-quiz-mcp:latest`（多架构）。
+- 完整交付链、Argo CD、统一 Web 导航与 Dashboard 入口见 [`docs/deployment-web.md`](../../docs/deployment-web.md)。
 
 ## 部署步骤（PowerShell）
 
@@ -18,12 +19,14 @@ kubectl create secret generic pptquiz-secret -n pptquiz `
 
 # 2. 统一替换域名与邮箱（把所有 mcp.example.com / you@example.com 改成你的值）
 
-# 3. 按顺序应用
+# 3. 按顺序应用（10-secret.yaml 若已用命令行创建可跳过）
 kubectl apply -f deploy/k8s/00-namespace-pvc.yaml
 kubectl apply -f deploy/k8s/10-secret.yaml
-kubectl apply -f deploy/k8s/20-deployment-service.yaml
-kubectl apply -f deploy/k8s/30-cert-manager.yaml
-kubectl apply -f deploy/k8s/40-ingress.yaml
+kubectl apply -k deploy/k8s
+
+# 可选：装好 Argo CD / Dashboard 后再加 Web 入口
+kubectl apply -f deploy/k8s/60-argocd-ingress.yaml
+kubectl apply -f deploy/k8s/70-dashboard-ingress.yaml
 
 # 4. 验证
 kubectl get ingress -n pptquiz -w

@@ -30,6 +30,23 @@ pptquiz/service.py        ← 任务队列 / 状态 / 产物
 
 默认仍是 stdio，现有配置零改动；只有云端模式需要 Ingress / 稳定域名 / TLS，详见 [docs/ingress-stable-address.md](docs/ingress-stable-address.md) 和 `deploy/k8s/README.md`。
 
+## 交付链与统一 Web 入口
+
+制品库用 **GHCR**：`push main` 触发 GitHub Actions 构建 `linux/amd64 + linux/arm64` 镜像并推送。Argo CD 监听本仓库 `deploy/k8s` 做 GitOps；K8s 用 streamable-http 对外服务。
+
+所有 Web 入口共用同一域名，用路径区分：
+
+| 路径 | 用途 |
+|---|---|
+| `/` | 统一导航页 |
+| `/healthz` | 服务状态 |
+| `/mcp` | MCP 端点（插件地址） |
+| `/files` | 任务产物 |
+| `/argocd` | GitOps 界面（需安装 Argo CD） |
+| `/dashboard` | 集群视图（需安装 Dashboard） |
+
+完整准备步骤、PowerShell 命令与常见坑见 [docs/deployment-web.md](docs/deployment-web.md)。本地 Docker/stdio 用户不需要这些 Web 入口。
+
 ## 隔离模型（scope + tier）
 
 MCP stdio 协议本身不带用户身份，所以**调用方必须显式传 `scope`**（用户 ID 或会话 ID）。同一个任务链路上所有工具传同一个 scope；不传时用 `PPTVS_DEFAULT_SCOPE`（默认 `default`），和历史任务完全兼容。
@@ -328,4 +345,4 @@ start_generation(..., idempotency_key="ppt-v1-2026") → {"task_id": "...", "ide
 
 ## 状态
 
-已推送到 `https://github.com/Zibin-git/ppt-training-video-quiz-mcp`。本轮隔离改造完成后需再提交推送。
+仓库地址 `https://github.com/Zibin-git/ppt-training-video-quiz-mcp`。GHCR / K8s / Argo CD / Web 入口的物料已备好，待 PAT 授权后随本轮改动一起推送；推送后 Actions 会自动构建镜像。
