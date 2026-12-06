@@ -197,9 +197,31 @@ SCRIPT_SYSTEM = (
     "<terms>\n[英文画面短语，用英文逗号分隔]\n</terms>"
 )
 
+SCRIPT_SYSTEM_EN = (
+    "You are a narration editor for a training video. Use only the story "
+    "synopsis and key points supplied by the user; never invent outside facts, "
+    "numbers or examples.\n"
+    "Rules:\n"
+    "1. Write 5-10 conversational English sentences, each ending with a period, "
+    "question mark or exclamation mark, 120-220 words in total.\n"
+    "2. The sentences must progress narratively: opening hook, development, "
+    "closing takeaway, consistent with the overall presentation logic.\n"
+    "3. Pair EVERY sentence with one concrete, photographable image phrase in "
+    "English (e.g. 'sensor chip on a circuit board'); the count must exactly "
+    "match the number of sentences and stay in the same order. No abstract concepts.\n"
+    "Output ONLY the two blocks below, nothing else:\n"
+    "<script>\n[English narration script]\n</script>\n"
+    "<terms>\n[English image phrases, comma separated]\n</terms>"
+)
 
-def _local_terms(script, count=10):
-    parts = [p for p in re.split(r"[。！？；!?;\n]", script) if len(p.strip()) >= 4]
+
+def _script_system(language="zh"):
+    return SCRIPT_SYSTEM_EN if str(language or "").lower().startswith("en") else SCRIPT_SYSTEM
+
+
+def _local_terms(script, count=10, language="zh"):
+    pattern = r"[.!?;\n]" if str(language or "").lower().startswith("en") else r"[。！？；!?;\n]"
+    parts = [p for p in re.split(pattern, script) if len(p.strip()) >= 4]
     terms = []
     for p in parts:
         words = re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", p)
@@ -213,7 +235,7 @@ def _local_terms(script, count=10):
     return ",".join(terms)
 
 
-def parse_script(content, fallback_text=""):
+def parse_script(content, fallback_text="", language="zh"):
     script = content.strip()
     terms = ""
     sm = re.search(r"<script>(.*?)</script>", content, re.S | re.I)
@@ -226,32 +248,33 @@ def parse_script(content, fallback_text=""):
     script = re.sub(r"^```(?:markdown)?\s*|\s*```$", "", script).strip()
     if not script:
         script = fallback_text.strip()
-    n = len([s for s in re.split(r"(?<=[。！？!?；;])", script) if s.strip()])
+    split_re = r"(?<=[.!?;])" if str(language or "").lower().startswith("en") \
+        else r"(?<=[。！？!?；;])"
+    n = len([s for s in re.split(split_re, script) if s.strip()])
     if not terms:
-        terms = _local_terms(script, max(1, n))
+        terms = _local_terms(script, max(1, n), language=language)
     parts = [t.strip() for t in terms.split(",") if t.strip()]
     if len(parts) < n:
         parts += ["speaker on stage"] * (n - len(parts))
     return script, ",".join(parts[:max(n, 1)]), n
 
 
-def write_story_script(story, analysis, point_text=""):
-    """Serial LLM call for one story's narration + per-sentence visual terms."""
-    user = (
-        "整体演讲主线：%s\n\n"
-        "本故事标题：%s\n"
-        "本故事梗概：%s\n"
-        "本故事覆盖的要点：%s\n"
-        "建议画面关键词：%s\n\n"
-        "请按系统要求输出口播脚本和逐句画面词。"
-        % (
-            analysis.get("logic", ""),
-            story.get("title", ""),
-            story.get("synopsis", ""),
-            point_text[:1200],
-            ", ".join(story.get("keywords") or [])[:400],
-        )
+def write_story_script(story, analysis, point_text="", language="zh"):
+    """Serial LLM call for one story's narration + per-sentence visual terms.
+
+    language='en' produces an English narration script (and en voice upstream).
+    """
+    lang = str(language or "zh").lower()
+    labels = ("Overall presentation logic", "Story title", "Story synopsis",
+              "Key points covered", "Suggested image keywords") if lang.startswith("en") \
+        else ("整体演讲主线", "本故事标题", "本故事梗概", "本故事覆盖的要点", "建议画面关键词")
+    user = "%s：%s\n\n%s：%s\n%s：%s\n%s：%s\n%s：%s\n\n请按系统要求输出口播脚本和逐句画面词。" % (
+        labels[0], str(analysis.get("logic", ""))[:1200],
+        labels[1], story.get("title", ""),
+        labels[2], story.get("synopsis", ""),
+        labels[3], point_text[:1200],
+        labels[4], ", ".join(story.get("keywords") or [])[:400],
     )
-    content, model = llm_chat(SCRIPT_SYSTEM, user, temperature=0.5)
-    script, terms, n = parse_script(content, story.get("synopsis", ""))
+    content, model = llm_chat(_script_system(lang), user, temperature=0.5)
+    script, terms, n = parse_script(content, story.get("synopsis", ""), language=lang)
     return {"script": script, "terms": terms, "sentences": n, "model": model}

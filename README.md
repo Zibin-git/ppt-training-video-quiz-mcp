@@ -21,7 +21,14 @@ pptquiz/service.py        ← 任务队列 / 状态 / 产物
         └── llm.py             可插拔 LLM/图像 provider
 ```
 
-没有 HTTP server，也没有 Web UI。所有能力通过 MCP tools 暴露。
+所有能力通过 MCP tools 暴露。**同一个镜像支持两种传输方式**，按需选择，工具/参数/隔离逻辑完全一致：
+
+| 模式 | 传输 | 插件地址 | 适用 |
+|---|---|---|---|
+| 本地 Docker / 桌面（默认） | stdio | `type: stdio` + `docker run -i` 命令 | 个人本机、离线、产物直接落本地 |
+| 云端 K8s | streamable-http | `type: streamable-http` + `url: https://<域名>/mcp` | 团队共享、网页/云端 Agent |
+
+默认仍是 stdio，现有配置零改动；只有云端模式需要 Ingress / 稳定域名 / TLS，详见 [docs/ingress-stable-address.md](docs/ingress-stable-address.md) 和 `deploy/k8s/README.md`。
 
 ## 隔离模型（scope + tier）
 
@@ -113,11 +120,63 @@ docker build -t pptquiz-mcp:latest .
 - 先调用 `describe_paths` 可让 agent 自己拿到当前是 docker 还是 native 模式、三个共享目录和映射规则。
 - 修改 `mcp.json` 后需要在 WorkBuddy 连接器界面重新 Trust，或重启 WorkBuddy 才会加载新配置。注意：不重启时当前会话仍是旧进程。
 
+### 云端模式（streamable-http，K8s 用）
+
+同一镜像通过参数切到 HTTP，不需要改代码或重建镜像：
+
+```powershell
+docker run --rm -p 8000:8000 `
+  --env-file C:/Users/hezb/.workbuddy/secrets/pptvs.env `
+  -e PPTVS_TRANSPORT=streamable-http `
+  -e PPTVS_PUBLIC_URL=https://mcp.example.com `
+  -e "PPTVS_HTTP_ALLOWED_HOSTS=mcp.example.com:*" `
+  -v D:/Users/Hezb/WorkBuddy/ppt-mcp-share/storage:/app/storage `
+  -v D:/Users/Hezb/WorkBuddy/ppt-mcp-share/tasks:/app/tasks `
+  pptquiz-mcp:latest
+```
+
+关键环境变量：
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `PPTVS_TRANSPORT` | `stdio` | `streamable-http` 时监听 HTTP；CLI `--transport` 优先级更高 |
+| `PPTVS_HTTP_HOST` / `PPTVS_HTTP_PORT` | `0.0.0.0` / `8000` | HTTP 监听地址与端口 |
+| `PPTVS_HTTP_PATH` | `/mcp` | MCP 端点路径 |
+| `PPTVS_PUBLIC_URL` | 空 | 稳定域名根地址；设置后产物/进度页返回可打开的 `url` |
+| `PPTVS_HTTP_ALLOWED_HOSTS` | 空 | 公网域名白名单，如 `mcp.example.com:*`；不设则关闭 DNS rebinding 防护，依赖网关控制 |
+
+`--transport streamable-http --host 0.0.0.0 --port 8000 --path /mcp` 与上述环境变量等价。
+HTTP 模式额外提供 `GET /healthz`（探针）和 `GET /files/{task_id}/{kind}?scope=...`（只读产物/进度页，kind 同 `get_artifact`，另加 `progress`）。
+云端客户端拿不到容器路径：PPT 用 `parse_ppt_base64` 上传，产物用返回的 `url` 打开。
+
 容器化自检（真实 MCP stdio 客户端经 `docker run -i`）：
 
 ```powershell
 .\.venv\Scripts\python.exe tests\mcp_client_docker.py
 ```
+
+## 一键安装（WorkBuddy 插件）
+
+不想手动配 `mcp.json` 和技能的用户，直接安装 `integrations/workbuddy/pptquiz-training-video` 插件即可：连接器 `pptquiz` 和“提到 MCP 就出勾选栏”的技能会一起装上，只需在首次连接时填写智谱 API Key。插件数据放在 `${PLUGIN_DATA}/share`、`tasks`、`storage`，更新不会丢。
+
+## 其它 Agent / 豆包适配
+
+服务端是标准 MCP stdio，工具在 Claude Desktop、Claude Code、Cursor、VS Code、Windsurf、Cline、豆包 Work 等支持本地自定义连接器的客户端里都能调用。
+
+| 客户端类型 | 代表软件 | 本 MCP 可用性 |
+|---|---|---|
+| 桌面/IDE 本地 stdio | Claude Desktop、Claude Code、Cursor、VS Code + Copilot、Windsurf、Cline、Zed、Replit | 直接可用，合并 `mcpServers.pptquiz` 配置后重启 |
+| 国产 Agent 本地客户端 | 豆包 Work（自定义连接器 STDIO） | 直接可用，仅限本地电脑客户端，网页版不可用 |
+| 部分支持 MCP 的助手 | ChatGPT / Codex | 工具可接，但实际能力取决于该功能开放范围 |
+| 云端/网页版 Agent | 各类 SaaS Agent | 用 `--transport streamable-http` 直接暴露 HTTPS 端点，无需额外网关 |
+
+自动勾选栏依赖宿主：
+
+- WorkBuddy：同包 Skill 自动触发；
+- 豆包：可用 `integrations/doubao/` 里的 `mcp.json` + `skills/`，豆包自定义连接器支持 STDIO，但仅限本地电脑客户端；
+- 其它客户端：服务端还提供 `ppt_quiz_workflow` prompt 和 `pptquiz://usage` resource；若宿主不展示它们，让 agent 先调用 `usage_guide` 就能拿到同样的勾选表。
+
+服务端默认 stdio；要接云端客户端，用 `--transport streamable-http` 启动（或 `PPTVS_TRANSPORT=streamable-http`）并部署到 Ingress，无需额外网关。清单见 `deploy/k8s/`，原理见 `docs/ingress-stable-address.md`。豆包本地客户端配置见 `integrations/doubao/README.md`。
 
 ## 原生 Python 方式（备用）
 
@@ -153,47 +212,49 @@ docker build -t pptquiz-mcp:latest .
 | `get_quiz` | 返回考核题 |
 | `get_artifact` | 定位 zip / html / quiz / mp4 等产物 |
 
-**所有 14 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
+**所有 15 个工具都接受可选参数 `scope`**，同一个会话内保持一致即可跨工具看到自己的任务与产物。
 
 ### 默认 Prompt 与勾选表（第一步读这里）
 
-不用每次手写长 prompt。先调用 `usage_guide(scope)`，它会返回两张勾选表；agent 直接渲染给用户勾选，未勾选项用默认值：
+不用每次手写长 prompt。**首选**调用 `checklist_widget_html(scope)`，把返回的 `data.html` 原样传给 `show_widget` —— 服务端已生成含中英双语、语言即时切换、每行小方框、radio 选项、固定项禁用框和确认按钮的完整片段，agent 不要自己写 widget JS（这是"勾 English 不切换"的根因）。需要结构化数据时再调 `usage_guide(scope, language='both')`，它一次返回中英两份完整清单（`data.locales.zh` / `data.locales.en`）。
+
+**v2 勾选表：多项可勾 + 前端即时切语言**
+
+- 第一项 `language`：默认中文（推荐）。勾选表 widget 顶部有 **中文 / English** 两个切换按钮，点 **English** 时由前端 JS 立即重绘整张表（含 fixed 与流程），**不再调用工具**；英文 prompt 用 `ppt_quiz_workflow(language='en')` / `pptquiz://usage/en`，后续说明也改英文。只有宿主不支持 widget 时才退回 `usage_guide(scope, language='en')` 重取。
+- **语言贯穿整个交付物**：选 English 后，agent 提交 `start_generation(..., language='en')`，并自行用英文写 analysis/stories/quiz；MCP 用英文写口播稿、en-US TTS 语音、英文考题与英文 HTML 页面。默认中文不受影响。
+- **两层勾选控件**：每个可调项先勾行首小方框（`item.checked`，多项可同时勾）启用该项；启用后从 `choices` 里用单选勾一项：`default`（推荐，预勾选）、系统 `option`、`others`（勾上后填具体值）。把选中 `choice.value` 按该项 `param` 映射到工具参数。
+- `fixed` 表显示为预勾选且 `disabled` 的小方框，不可改，只说明 MCP 固定提供什么。
 
 ```text
-可调要求（可勾选）
-- [x] 会话隔离 ID（必填）        scope
-- [ ] 演讲标题                  start_generation.title
-- [ ] 分析重点                  focus
-- [ ] 故事数量                  stories 长度（建议 4-6，上限 12）
-- [x] 生成考核题                quiz_enabled
-- [x] 题目数量（默认 6）         quiz_count
-- [x] 题型 mixed                quiz_type
-- [ ] 画面比例 16:9             aspect（9:16 / 1:1）
-- [ ] 校验失败自动回退默认 LLM   on_invalid=fallback（会产生费用，默认 reject）
-- [x] 重试幂等键                idempotency_key
-- [ ] 记录本次分析模型名         analysis_model
+可调要求（每项勾一个选项）
+- [x] 输出语言              language      → 中文（默认，推荐）/ English
+- [x] 会话隔离 ID（必填）    scope         → default（推荐）/ 自定义（我来填）
+- [ ] 演讲标题              title         → 默认（推荐）/ 自定义
+- [ ] 分析重点              focus         → 留空（推荐）/ 自定义
+- [ ] 故事数量              stories       → 自动（推荐）/ 4 / 6 / 12 / 自定义
+- [x] 生成考核题            quiz_enabled  → 生成（推荐）/ 不生成 / 自定义
+- [x] 题目数量              quiz_count    → 6（推荐）/ 3 / 10 / 自定义
+- [x] 题型                  quiz_type     → mixed（推荐）/ single / multiple / 自定义
+- [ ] 画面比例              aspect        → 16:9（推荐）/ 9:16 / 1:1 / 自定义
+- [ ] 校验失败回退          on_invalid    → reject（推荐）/ fallback（收费）/ 自定义
+- [x] 重试幂等键            idempotency_key → 留空（推荐）/ 自定义
+- [ ] 记录分析模型名        analysis_model → 不记录（推荐）/ 自定义
 
-MCP 固定提供（已勾选，不可改）
-- [x] PPT 逐页文本解析
-- [x] 结构化契约校验（v1）
-- [x] 出图、TTS 与视频合成
-- [x] HTML 与 zip 打包
-- [x] 任务状态机与日志
-- [x] scope 隔离与路径白名单
-- [x] 幂等与内容指纹
-- [x] 免费串行 / 付费并行调度
-- [x] 产物持久化与历史找回
+MCP 固定提供（已勾选，不可改）：PPT 解析、契约校验、出图/TTS/视频、HTML/zip、任务状态、
+scope 隔离、幂等指纹、串行/并行调度、产物持久化与历史找回（共 9 项）。
 ```
 
-同一份清单通过三种方式暴露，宿主支持哪种就用哪种：
+同一份清单通过四种方式暴露，宿主支持哪种就用哪种：
 
 | 入口 | 形态 | 适用 |
 |---|---|---|
-| `usage_guide(scope)` 工具 | 结构化 JSON | 所有宿主，包括 WorkBuddy |
-| `ppt_quiz_workflow` prompt | 标准 MCP prompt | 宿主支持 prompts 时可直接取用 |
-| `pptquiz://usage` resource | 机器可读 JSON | 宿主支持 resources 时按需读取 |
+| `checklist_widget_html(scope)` 工具 | 完整 widget HTML | 首选；原样交给 `show_widget`，语言即时切换、checkbox 齐全 |
+| `usage_guide(scope, language)` 工具 | 结构化 JSON | 所有宿主，包括 WorkBuddy；`'both'` 取中英两份，`'en'`/`'zh'` 取单语 |
+| `ppt_quiz_workflow(language)` prompt | 标准 MCP prompt | 宿主支持 prompts 时可直接取用；有 `language` 参数 |
+| `pptquiz://usage` resource | 机器可读 JSON | 中文清单 |
+| `pptquiz://usage/en` resource | 机器可读 JSON | 英文清单 |
 
-清单由 `pptquiz/usage.py` 单一维护，默认值和数量上限直接读 `config` / `contract`，不会与真实工具签名脱节。agent 把用户勾选的 id 按表中 `param` 字段映射到工具参数即可。
+清单由 `pptquiz/usage.py` 单一维护，默认值和数量上限直接读 `config` / `contract`，不会与真实工具签名脱节。agent 把用户勾选的 `choice.value` 按该项 `param` 字段映射到工具参数即可。
 
 ### 实时进度页与结果区预览
 

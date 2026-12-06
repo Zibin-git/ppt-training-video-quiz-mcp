@@ -184,6 +184,7 @@ def write_progress(meta) -> dict:
         "scope": scope,
         "path": str(path),
         "host_path": config.container_to_host(path),
+        "url": config.artifact_url(task_id, "progress", scope),
         "size": path.stat().st_size,
         "auto_refresh_seconds": 3,
     }

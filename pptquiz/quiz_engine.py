@@ -43,8 +43,36 @@ QUIZ_SYSTEM = (
     '{"questions":[{"id":1,"type":"single","point_id":2,"question":"题干",'
     '"options":[{"key":"A","text":"选项一"},{"key":"B","text":"选项二"},'
     '{"key":"C","text":"选项三"},{"key":"D","text":"选项四"}],'
-    '"answer":["A"],"explanation":"解析"}]}'
+    '    "answer":["A"],"explanation":"解析"}]}'
 )
+
+QUIZ_SYSTEM_EN = (
+    "You are a training assessment author. Use ONLY the PPT key points supplied "
+    "by the user; never introduce outside facts, numbers or examples.\n"
+    "Task: write %d questions based on the key points. Question type follows the "
+    "user's choice (single = one correct answer, multiple = several, mixed = both).\n"
+    "Rules:\n"
+    "1. For each question give type (single/multiple), question (clear stem), 4 "
+    "options (keys A/B/C/D), answer (array of correct keys; single must have 1, "
+    "multiple must have 2 or more), and explanation (1-2 sentences citing the key point).\n"
+    "2. Distractors must be plausible but clearly wrong; do not copy another key "
+    "point verbatim in a way that creates ambiguity.\n"
+    "3. For multiple-choice questions there must be 2-3 correct answers; single "
+    "questions exactly 1.\n"
+    "4. Set point_id to the id of the key point the question is based on, or 0 if unsure.\n"
+    "5. Do not repeat questions; cover different key points where possible.\n"
+    "ALL question text, options and explanations MUST be written in English.\n"
+    "Output ONLY one JSON object, no markdown and no explanation. Format:\n"
+    '{"questions":[{"id":1,"type":"single","point_id":2,"question":"stem",'
+    '"options":[{"key":"A","text":"option one"},{"key":"B","text":"option two"},'
+    '{"key":"C","text":"option three"},{"key":"D","text":"option four"}],'
+    '"answer":["A"],"explanation":"explanation"}]}'
+)
+
+
+def _quiz_system(language="zh", count=6):
+    template = QUIZ_SYSTEM_EN if str(language or "").lower().startswith("en") else QUIZ_SYSTEM
+    return template % count
 
 
 def _strip_json(text):
@@ -85,13 +113,16 @@ def _points_of(analysis):
     return points
 
 
-def fallback_quiz(analysis, count=6, qtype="mixed"):
+def fallback_quiz(analysis, count=6, qtype="mixed", language="zh"):
     """Deterministic questions built from key points; no network, always valid."""
+    en = str(language or "").lower().startswith("en")
     points = _points_of(analysis)
     if not points:
-        points = [{"id": 1, "text": str(analysis.get("logic") or "本次演讲的核心内容").strip()[:200],
-                   "slides": []}] if isinstance(analysis, dict) else [
-            {"id": 1, "text": "本次演讲的核心内容", "slides": []}]
+        points = [{"id": 1, "text": str(analysis.get("logic") or (
+            "The core content of this presentation" if en else "本次演讲的核心内容"
+        )).strip()[:200], "slides": []}] if isinstance(analysis, dict) else [
+            {"id": 1, "text": "The core content of this presentation" if en
+             else "本次演讲的核心内容", "slides": []}]
     count = max(1, min(30, int(count or 6)))
     types = _wanted_types(count, qtype)
     questions = []
@@ -99,23 +130,32 @@ def fallback_quiz(analysis, count=6, qtype="mixed"):
         point = points[(i - 1) % len(points)]
         others = [p for p in points if p["id"] != point["id"]] or points
         correct = point["text"]
-        distractors = ["并非：" + _short(p["text"], 34) for p in others[:3]]
+        distractors = [(("Not: " if en else "并非：") + _short(p["text"], 34))
+                       for p in others[:3]]
         while len(distractors) < 3:
-            distractors.append("以上均不是本次演讲涉及的内容")
+            distractors.append("None of the above appears in this presentation" if en
+                               else "以上均不是本次演讲涉及的内容")
         if qtype_i == "multiple":
             partner = others[0] if others else point
             correct_items = [correct, partner["text"]]
             wrong_items = distractors[:2]
             options = correct_items + wrong_items
             answer_idx = [0, 1]
-            question = "下列哪些内容属于本次演讲的关键要点？（多选）"
-            explanation = ("依据要点 #%d「%s」与要点 #%d「%s」，其余选项与 PPT 内容不符。"
-                           % (point["id"], _short(correct, 24), partner["id"], _short(partner["text"], 24)))
+            question = ("Which of the following are key points of this presentation? (Select all that apply.)"
+                        if en else "下列哪些内容属于本次演讲的关键要点？（多选）")
+            explanation = (("Based on key point #%d '%s' and key point #%d '%s'; the other options are not in the PPT."
+                            % (point["id"], _short(correct, 24), partner["id"], _short(partner["text"], 24)))
+                           if en else
+                           ("依据要点 #%d「%s」与要点 #%d「%s」，其余选项与 PPT 内容不符。"
+                            % (point["id"], _short(correct, 24), partner["id"], _short(partner["text"], 24))))
         else:
             options = [correct] + distractors[:3]
             answer_idx = [0]
-            question = "关于本次演讲要点「%s」，下列哪项表述正确？" % _short(correct, 30)
-            explanation = "依据要点 #%d「%s」。" % (point["id"], _short(correct, 40))
+            question = (("Regarding key point '%s', which statement is correct?"
+                         % _short(correct, 30)) if en else
+                        ("关于本次演讲要点「%s」，下列哪项表述正确？" % _short(correct, 30)))
+            explanation = (("Based on key point #%d '%s'." % (point["id"], _short(correct, 40)))
+                           if en else "依据要点 #%d「%s」。" % (point["id"], _short(correct, 40)))
         # Rotate the correct answer across positions so the answer is not always A.
         order = [0, 1, 2, 3]
         shift = (i - 1) % 4
@@ -215,8 +255,11 @@ def _normalize(data, count, qtype, points, model=""):
     }
 
 
-def generate_quiz(analysis, count=None, qtype=None, slide_count=0):
-    """Return a quiz dict. One serial LLM call; deterministic fallback on failure."""
+def generate_quiz(analysis, count=None, qtype=None, slide_count=0, language="zh"):
+    """Return a quiz dict. One serial LLM call; deterministic fallback on failure.
+
+    language='en' writes stems, options and explanations in English.
+    """
     count = int(count or config.QUIZ_COUNT)
     count = max(1, min(30, count))
     qtype = (qtype or config.QUIZ_TYPE).lower()
@@ -224,7 +267,7 @@ def generate_quiz(analysis, count=None, qtype=None, slide_count=0):
         qtype = "mixed"
     points = _points_of(analysis)
     if not points:
-        return fallback_quiz(analysis, count, qtype)
+        return fallback_quiz(analysis, count, qtype, language=language)
 
     logic = ""
     if isinstance(analysis, dict):
@@ -234,19 +277,31 @@ def generate_quiz(analysis, count=None, qtype=None, slide_count=0):
                         "（第 %s 页）" % ",".join(str(n) for n in p["slides"]) if p["slides"] else "")
         for p in points
     )
-    user = (
-        "请依据以下 PPT key points 出题。\n"
-        "演讲主线：%s\n"
-        "题目数量：%d\n"
-        "题型：%s\n\n"
-        "key points：\n%s\n"
-        % (logic or "（未提供）", count, qtype, outline)
-    )
+    en = str(language or "").lower().startswith("en")
+    if en:
+        user = (
+            "Write a quiz based on the following PPT key points.\n"
+            "Presentation logic: %s\n"
+            "Number of questions: %d\n"
+            "Question type: %s\n\n"
+            "Key points:\n%s\n"
+            % (logic or "(not provided)", count, qtype, outline)
+        )
+    else:
+        user = (
+            "请依据以下 PPT key points 出题。\n"
+            "演讲主线：%s\n"
+            "题目数量：%d\n"
+            "题型：%s\n\n"
+            "key points：\n%s\n"
+            % (logic or "（未提供）", count, qtype, outline)
+        )
     try:
-        content, model = llm.llm_chat(QUIZ_SYSTEM % count, user, temperature=0.3, timeout=90)
+        content, model = llm.llm_chat(_quiz_system(language, count), user,
+                                      temperature=0.3, timeout=90)
         result = _normalize(json.loads(_strip_json(content)), count, qtype, points, model)
         return result
     except Exception as exc:
-        result = fallback_quiz(analysis, count, qtype)
+        result = fallback_quiz(analysis, count, qtype, language=language)
         result["fallback_reason"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
         return result

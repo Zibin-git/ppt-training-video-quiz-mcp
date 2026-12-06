@@ -17,10 +17,53 @@ def nl2br(value):
     return esc(value).replace("\n", "<br>")
 
 
+UI_ZH = {
+    "html_lang": "zh-CN", "doc_title": "培训视频与考核", "default_title": "PPT 视频演讲",
+    "hint_video": "点击播放本故事；播完可自动翻到下一页（右上角开关）",
+    "story_kicker": "故事", "story_default": "故事", "navhint": "← → / 空格 翻页 &nbsp;·&nbsp; F 全屏 &nbsp;·&nbsp; 点击左右边缘翻页",
+    "single": "单选题", "multiple": "多选题", "quiz_kicker": "考核题",
+    "submit": "提交本题", "next": "下一题 →", "quiz_nav": "选择答案后点「提交本题」即时判分；",
+    "multi_hint": "多选题需选出全部正确答案才计分。", "single_hint": "单选题只计一个答案。",
+    "score_kicker": "ASSESSMENT RESULT", "score_title": "考核成绩", "score_line": "得分",
+    "accuracy": "正确率", "retry": "重新答题", "back_cover": "回到封面",
+    "metric_story": "个故事", "metric_point": "个关键点", "metric_slide": "页原始PPT",
+    "key_points": "关键点", "point_label": "要点", "start": "开始演讲 →", "metric_quiz": "道考核题",
+    "end_title": "演讲完成", "end_line": "共 %d 个故事视频，已按 PPT 逻辑顺序串联。",
+    "end_quiz": "已完成 %d 题考核。", "name_cover": "封面", "name_story": "故事",
+    "name_quiz": "考核题", "name_score": "成绩", "name_end": "结束",
+    "fb_ok": "✅ 回答正确！", "fb_bad": "❌ 回答错误。", "fb_answer": "正确答案：",
+    "fb_expl": "解析：", "unanswered": "未作答", "mark_ok": "✔ 正确", "mark_bad": "✘ 错误",
+    "your_answer": "你的答案：",
+}
+UI_EN = {
+    "html_lang": "en", "doc_title": "Training video & assessment", "default_title": "PPT presentation",
+    "hint_video": "Click to play this story; when it ends it can auto-advance (toggle at top right)",
+    "story_kicker": "Story", "story_default": "Story", "navhint": "← → / Space to navigate &nbsp;·&nbsp; F for fullscreen &nbsp;·&nbsp; click page edges to navigate",
+    "single": "Single choice", "multiple": "Multiple choice", "quiz_kicker": "Question",
+    "submit": "Submit answer", "next": "Next question →", "quiz_nav": "Choose an answer and click submit to grade instantly;",
+    "multi_hint": "Select all correct answers to score.", "single_hint": "Only one correct answer.",
+    "score_kicker": "ASSESSMENT RESULT", "score_title": "Assessment result", "score_line": "Score",
+    "accuracy": "Accuracy", "retry": "Try again", "back_cover": "Back to cover",
+    "metric_story": "stories", "metric_point": "key points", "metric_slide": "source slides",
+    "key_points": "Key points", "point_label": "Key point", "start": "Start presentation →", "metric_quiz": "quiz questions",
+    "end_title": "Presentation complete", "end_line": "%d story videos, arranged in the PPT's logical order.",
+    "end_quiz": "Completed %d quiz questions.", "name_cover": "Cover", "name_story": "Story",
+    "name_quiz": "Question", "name_score": "Score", "name_end": "End",
+    "fb_ok": "Correct!", "fb_bad": "Incorrect.", "fb_answer": "Correct answer: ",
+    "fb_expl": "Explanation: ", "unanswered": "No answer", "mark_ok": "✔ Correct", "mark_bad": "✘ Wrong",
+    "your_answer": "Your answer: ",
+}
+
+
+def ui_strings(language="zh"):
+    return UI_EN if str(language or "").lower().startswith("en") else UI_ZH
+
+
 def build_presentation(meta, stories, task_dir):
     """Write presentation.html into task_dir and return its path."""
     task_dir = Path(task_dir)
-    title = meta.get("title") or "PPT 视频演讲"
+    ui = ui_strings(meta.get("language"))
+    title = meta.get("title") or ui["default_title"]
     analysis = meta.get("analysis") if isinstance(meta.get("analysis"), dict) else {}
     logic = analysis.get("logic", "")
     key_points = analysis.get("key_points") or []
@@ -45,21 +88,23 @@ def build_presentation(meta, stories, task_dir):
       <div class="stage-head"><span class="chapter">STORY {idx:02d} / {total:02d}</span>
         <span class="tag">{video}</span></div>
       <video class="clip" src="{video}" controls playsinline preload="metadata"></video>
-      <p class="hint-video">点击播放本故事；播完可自动翻到下一页（右上角开关）</p>
+      <p class="hint-video">{ui_hint_video}</p>
     </div>
     <aside class="notes">
-      <div class="kicker">故事 {idx:02d}</div>
+      <div class="kicker">{ui_story_kicker} {idx:02d}</div>
       <h2>{title}</h2>
       <p class="synopsis">{synopsis}</p>
       <div class="kwbox">{keywords}</div>
       <div class="rule"></div>
-      <p class="navhint">← → / 空格 翻页 &nbsp;·&nbsp; F 全屏 &nbsp;·&nbsp; 点击左右边缘翻页</p>
+      <p class="navhint">{ui_navhint}</p>
     </aside>
   </div>
 </section>""".format(
             idx=i, total=len(stories),
+            ui_hint_video=ui["hint_video"], ui_story_kicker=ui["story_kicker"],
+            ui_navhint=ui["navhint"],
             video=esc(s.get("video_file", "story_%02d.mp4" % i)),
-            title=esc(s.get("title", "故事 %d" % i)),
+            title=esc(s.get("title", "%s %d" % (ui["story_default"], i))),
             synopsis=nl2br(s.get("synopsis", "")),
             keywords=keywords,
         ))
@@ -72,7 +117,7 @@ def build_presentation(meta, stories, task_dir):
             opts = q.get("options") or []
             single = q.get("type") != "multiple"
             input_type = "radio" if single else "checkbox"
-            type_label = "单选题" if single else "多选题"
+            type_label = ui["single"] if single else ui["multiple"]
             opt_html = "".join(
                 '<label class="opt"><input type="{it}" name="q{qi}" value="{k}">'
                 '<span class="optkey">{k}</span><span class="opttext">{t}</span></label>'.format(
@@ -83,23 +128,26 @@ def build_presentation(meta, stories, task_dir):
             quiz_pages.append("""
 <section class="page quiz" data-index="{idx}" data-answer="{answer}" data-expl="{expl}">
   <div class="sheet quiz-sheet">
-    <div class="qhead"><span class="kicker">考核题 {i:02d} / {total:02d}</span>
-      <span class="tag">{type_label} · 要点 #{point}</span></div>
+    <div class="qhead"><span class="kicker">{ui_quiz_kicker} {i:02d} / {total:02d}</span>
+      <span class="tag">{type_label} · {ui_point_label} #{point}</span></div>
     <h2 class="qtitle">{question}</h2>
     <div class="options">{options}</div>
     <div class="qfeedback" style="display:none"></div>
     <div class="qactions">
-      <button class="submit-q" data-q="{idx}">提交本题</button>
-      <button class="next-q" data-q="{idx}" style="display:none">下一题 →</button>
+      <button class="submit-q" data-q="{idx}">{ui_submit}</button>
+      <button class="next-q" data-q="{idx}" style="display:none">{ui_next}</button>
     </div>
-    <p class="navhint">选择答案后点「提交本题」即时判分；{multi_hint}</p>
+    <p class="navhint">{ui_quiz_nav} {multi_hint}</p>
   </div>
 </section>""".format(
                 idx=len(stories) + i, i=i, total=total_q,
                 answer=esc(answer), expl=esc(q.get("explanation", "")),
                 type_label=type_label, point=esc(q.get("point_id", 0)),
                 question=nl2br(q.get("question", "")), options=opt_html,
-                multi_hint="多选题需选出全部正确答案才计分。" if not single else "单选题只计一个答案。",
+                ui_quiz_kicker=ui["quiz_kicker"],
+                ui_point_label=ui["point_label"],
+                ui_submit=ui["submit"], ui_next=ui["next"], ui_quiz_nav=ui["quiz_nav"],
+                multi_hint=ui["multi_hint"] if not single else ui["single_hint"],
             ))
 
     # ---- score page -------------------------------------------------------
@@ -108,16 +156,19 @@ def build_presentation(meta, stories, task_dir):
         score_page = """
 <section class="page score" data-index="{idx}">
   <div class="sheet score-sheet">
-    <div class="kicker">ASSESSMENT RESULT</div>
-    <h1>考核成绩</h1>
-    <div class="scoreline">得分 <span id="scoreNum">0</span> / {total} &nbsp;·&nbsp; 正确率 <span id="scoreRate">0%</span></div>
+    <div class="kicker">{ui_score_kicker}</div>
+    <h1>{ui_score_title}</h1>
+    <div class="scoreline">{ui_score_line} <span id="scoreNum">0</span> / {total} &nbsp;·&nbsp; {ui_accuracy} <span id="scoreRate">0%</span></div>
     <div class="review" id="review"></div>
     <div class="qactions">
-      <button class="start" id="retryBtn">重新答题</button>
-      <button class="ghost" id="backCoverBtn">回到封面</button>
+      <button class="start" id="retryBtn">{ui_retry}</button>
+      <button class="ghost" id="backCoverBtn">{ui_back_cover}</button>
     </div>
   </div>
-</section>""".format(idx=len(stories) + len(questions) + 1, total=len(questions))
+</section>""".format(idx=len(stories) + len(questions) + 1, total=len(questions),
+                     ui_score_kicker=ui["score_kicker"], ui_score_title=ui["score_title"],
+                     ui_score_line=ui["score_line"], ui_accuracy=ui["accuracy"],
+                     ui_retry=ui["retry"], ui_back_cover=ui["back_cover"])
 
     cover = """
 <section class="page cover active" data-index="0">
@@ -126,39 +177,44 @@ def build_presentation(meta, stories, task_dir):
     <h1>{title}</h1>
     <p class="logic">{logic}</p>
     <div class="cover-grid">
-      <div><span class="metric">{nstory}</span><span class="metric-label">个故事</span></div>
-      <div><span class="metric">{npoint}</span><span class="metric-label">个关键点</span></div>
-      <div><span class="metric">{nslide}</span><span class="metric-label">页原始PPT</span></div>
+      <div><span class="metric">{nstory}</span><span class="metric-label">{ui_metric_story}</span></div>
+      <div><span class="metric">{npoint}</span><span class="metric-label">{ui_metric_point}</span></div>
+      <div><span class="metric">{nslide}</span><span class="metric-label">{ui_metric_slide}</span></div>
       {quiz_metric}
     </div>
-    <div class="pointbox"><h3>关键点</h3><ol>{points}</ol></div>
-    <button class="start" id="startBtn">开始演讲 →</button>
+    <div class="pointbox"><h3>{ui_key_points}</h3><ol>{points}</ol></div>
+    <button class="start" id="startBtn">{ui_start}</button>
   </div>
 </section>""".format(
         title=esc(title), logic=nl2br(logic),
+        ui_metric_story=ui["metric_story"], ui_metric_point=ui["metric_point"],
+        ui_metric_slide=ui["metric_slide"], ui_key_points=ui["key_points"],
+        ui_start=ui["start"],
         nstory=len(stories), npoint=len(key_points),
         nslide=int(meta.get("slide_count") or 0), points=cover_points,
-        quiz_metric=("<div><span class='metric'>%d</span><span class='metric-label'>道考核题</span></div>"
-                     % len(questions)) if quiz_on else "",
+        quiz_metric=("<div><span class='metric'>%d</span><span class='metric-label'>%s</span></div>"
+                     % (len(questions), ui["metric_quiz"])) if quiz_on else "",
     )
 
     ending = """
 <section class="page ending" data-index="{end}">
   <div class="sheet end-sheet">
     <div class="kicker">THE END</div>
-    <h1>演讲完成</h1>
-    <p>共 {n} 个故事视频，已按 PPT 逻辑顺序串联。{quiz_note}</p>
-    <button class="start" id="restartBtn">回到封面</button>
+    <h1>{ui_end_title}</h1>
+    <p>{end_line} {quiz_note}</p>
+    <button class="start" id="restartBtn">{ui_back_cover}</button>
   </div>
 </section>""".format(end=len(stories) + len(questions) + (2 if quiz_on else 1) + 1,
-                     n=len(stories),
-                     quiz_note=("已完成 %d 题考核。" % len(questions)) if quiz_on else "")
+                     n=len(stories), ui_end_title=ui["end_title"],
+                     ui_back_cover=ui["back_cover"],
+                     end_line=ui["end_line"] % len(stories),
+                     quiz_note=(ui["end_quiz"] % len(questions)) if quiz_on else "")
 
     all_pages = [cover] + pages + quiz_pages + ([score_page] if quiz_on else []) + [ending]
     page_count = len(all_pages)
-    names = ["封面"] + [s.get("title", "故事") for s in stories] \
-        + (["考核题 %d" % i for i in range(1, len(questions) + 1)] if quiz_on else []) \
-        + (["成绩"] if quiz_on else []) + ["结束"]
+    names = [ui["name_cover"]] + [s.get("title", ui["name_story"]) for s in stories] \
+        + (["%s %d" % (ui["name_quiz"], i) for i in range(1, len(questions) + 1)] if quiz_on else []) \
+        + ([ui["name_score"]] if quiz_on else []) + [ui["name_end"]]
     dots = "".join(
         "<button class='dot%s' data-go='%d' title='%s'></button>"
         % (" active" if i == 0 else "", i, esc(name))
@@ -166,11 +222,11 @@ def build_presentation(meta, stories, task_dir):
     )
 
     doc = """<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{ui_html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} · 培训视频与考核</title>
+<title>{title} · {ui_doc_title}</title>
 <style>
 :root{{--bg:#0e1014;--sheet:#191c22;--sheet2:#20242c;--line:#343945;--text:#eef1f6;--muted:#a7b0be;--accent:#6ec7d9;--gold:#e0b978;--ok:#5fd0a6;--err:#f7768e}}
 *{{box-sizing:border-box}}
@@ -354,8 +410,8 @@ button{{font-family:inherit;cursor:pointer}}
     const fb=page.querySelector('.qfeedback');
     fb.style.display='block';
     fb.className='qfeedback '+(ok?'ok':'bad');
-    fb.innerHTML=(ok?'✅ 回答正确！':'❌ 回答错误。')+'　正确答案：<b>'+correct.join('、')+'</b>'
-      +(page.dataset.expl?'<br>解析：'+page.dataset.expl:'');
+    fb.innerHTML=(ok?'{ui_fb_ok}':'{ui_fb_bad}')+' {ui_fb_answer}<b>'+correct.join('、')+'</b>'
+      +(page.dataset.expl?'<br>{ui_fb_expl}'+page.dataset.expl:'');
     btn.style.display='none';
     page.querySelector('.next-q').style.display='inline-block';
     answers[page.dataset.index]={{ok:ok,picked:picked,correct:correct}};
@@ -371,12 +427,12 @@ button{{font-family:inherit;cursor:pointer}}
       const r=answers[p.dataset.index];
       const ok=!!(r&&r.ok);
       if(ok)score++;
-      const picked=r?r.picked.join('、'):'未作答';
+      const picked=r?r.picked.join('、'):'{ui_unanswered}';
       const correct=(p.dataset.answer||'').split(',').filter(Boolean).join('、');
       const q=p.querySelector('.qtitle').textContent;
-      return '<div class="ritem"><div class="rhead"><span>'+q+'</span><span class="'+(ok?'right':'wrong')+'">'+(ok?'✔ 正确':'✘ 错误')+'</span></div>'+
-        '<div class="ans">你的答案：'+picked+'　|　正确答案：'+correct+'</div>'+
-        (p.dataset.expl?'<div class="expl">解析：'+p.dataset.expl+'</div>':'')+'</div>';
+      return '<div class="ritem"><div class="rhead"><span>'+q+'</span><span class="'+(ok?'right':'wrong')+'">'+(ok?'{ui_mark_ok}':'{ui_mark_bad}')+'</span></div>'+
+        '<div class="ans">{ui_your_answer}'+picked+'　|　{ui_fb_answer}'+correct+'</div>'+
+        (p.dataset.expl?'<div class="expl">{ui_fb_expl}'+p.dataset.expl+'</div>':'')+'</div>';
     }}).join('');
     document.getElementById('scoreNum').textContent=score;
     document.getElementById('scoreRate').textContent=(total?Math.round(score/total*100):0)+'%';
@@ -405,6 +461,11 @@ button{{font-family:inherit;cursor:pointer}}
         title=esc(title), cover=cover, pages="\n".join(pages),
         quiz_pages="\n".join(quiz_pages), score_page=score_page, ending=ending,
         dots=dots, names="[" + ",".join('"%s"' % esc(n) for n in names) + "]",
+        ui_html_lang=ui["html_lang"], ui_doc_title=ui["doc_title"],
+        ui_fb_ok=ui["fb_ok"], ui_fb_bad=ui["fb_bad"],
+        ui_fb_answer=ui["fb_answer"], ui_fb_expl=ui["fb_expl"],
+        ui_unanswered=ui["unanswered"], ui_mark_ok=ui["mark_ok"],
+        ui_mark_bad=ui["mark_bad"], ui_your_answer=ui["your_answer"],
     )
     out = task_dir / "presentation.html"
     out.write_text(doc, encoding="utf-8")

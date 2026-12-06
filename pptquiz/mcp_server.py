@@ -8,18 +8,28 @@ Every tool returns a uniform envelope:
 ``retryable=false`` means the agent must change arguments (or configure a key)
 before calling again; ``true`` means an identical call may succeed later.
 """
+import argparse
 import functools
+import sys
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from . import service, usage
+from . import config, service, usage, widget
 
 mcp = FastMCP(
     "ppt-training-video-quiz-mcp",
     instructions=(
-        "第一步先调用 usage_guide(scope) 拿到可调/固定能力勾选表，展示给用户勾选；"
-        "未勾选项用默认值。宿主支持时也可读取 ppt_quiz_workflow prompt 或 pptquiz://usage resource。"
+        "第一步调用 usage_guide(scope, language='both')，一次拿到 locales.zh 与 locales.en 两份完整清单。"
+        "把勾选表渲染成 widget 时同时内嵌这两份数据：首项 language 默认中文，用户勾 English 时由前端 JS "
+        "立即重绘整张表（含 fixed 与流程），不要再调用工具；如果宿主不支持 widget，才用 "
+        "usage_guide(scope, language='en') 重新取表。英文 prompt 用 ppt_quiz_workflow(language='en') 或 "
+        "pptquiz://usage/en，用户选英文后你后续所有说明都用英文。"
+        "每个可调项先勾行首小方框（item.checked，多项可同时勾）启用，再从 choices 里用单选勾 "
+        "default（推荐）/系统 option/others 自填；未勾选项用 default，把选中 choice 的 value 映射到对应参数。"
+        "fixed 行显示成预勾选且 disabled 的小方框，不可改。"
+        "宿主支持时也可读取 ppt_quiz_workflow prompt 或 pptquiz://usage（中文）/ pptquiz://usage/en（英文）resource。"
         "把 PPT 转成带考核题的演讲视频。工具直接调用本地服务层，不依赖 HTTP 服务。"
         "每个工具统一返回 {ok, data, error}；error 含 code/message/retryable。"
         "生成是异步任务：先 start_generation 拿到 task_id，再用 get_task_status 或 "
@@ -68,29 +78,171 @@ def envelope(func: Callable) -> Callable:
     return wrapper
 
 
-def main():
-    """Run the MCP server over stdio (for WorkBuddy / Claude Desktop)."""
+def _configure_http(transport: str, host: str, port: int, path: str):
+    """Apply HTTP runtime settings on the module-level FastMCP instance.
+
+    FastMCP reads these fields when building the ASGI app inside ``run()``, so
+    mutating settings here (before run) is enough; no second server object is
+    created. DNS rebinding protection is relaxed only when the operator lists
+    public hostnames, otherwise the SDK default (localhost only) is kept.
+    """
+    mcp.settings.host = host
+    mcp.settings.port = port
+    mcp.settings.streamable_http_path = path
+
+    allowed_hosts = config.http_allowed_hosts()
+    if not allowed_hosts:
+        # In K8s the Ingress routes by hostname, and the client sends a public
+        # Host header. Keep localhost defaults plus an explicit allowlist path;
+        # if none configured, disable rebinding checks so the public URL works.
+        mcp.settings.transport_security = None
+        print(
+            "[pptquiz] PPTVS_HTTP_ALLOWED_HOSTS 未设置：已关闭 DNS rebinding 防护，"
+            "依赖 Ingress/网关做域名与来源控制。公网部署建议设置该变量。",
+            file=sys.stderr,
+        )
+    else:
+        from mcp.server.transport_security import TransportSecuritySettings
+        hosts = list(allowed_hosts) + ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+        origins = ["https://" + h for h in allowed_hosts]
+        origins += ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+            allowed_origins=origins,
+        )
+
+    url = config.public_url() or ("http://%s:%d%s" % (
+        "localhost" if host in ("0.0.0.0", "::") else host, port, path
+    ))
+    print("[pptquiz] transport=streamable-http url=%s" % url, file=sys.stderr)
+
+
+def _register_http_routes():
+    """Read-only HTTP endpoints for K8s probes and artifact/progress access.
+
+    Registered unconditionally but harmless in stdio mode (no ASGI server).
+    In cloud mode the agent cannot open a container path, so these give the
+    plugin/browser a URL. Any path outside storage/tasks is rejected; artifact
+    kinds are resolved through the same allowlist as get_artifact.
+    """
+    from starlette.responses import JSONResponse, Response
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request):
+        return JSONResponse({
+            "ok": True,
+            "transport": config.transport(),
+            "public_url": config.public_url(),
+        })
+
+    @mcp.custom_route("/files/{task_id}/{kind}", methods=["GET"])
+    async def files(request):
+        from . import progress
+        task_id = request.path_params["task_id"]
+        kind = request.path_params["kind"]
+        scope = request.query_params.get("scope") or config.DEFAULT_SCOPE
+        try:
+            scope = config.normalize_scope(scope)
+            if not all(c in "0123456789abcdefABCDEF-" for c in task_id):
+                raise service.ToolError("INVALID_ARGUMENT", "非法 task_id", False)
+            if kind == "progress":
+                path = progress.path_for(task_id, scope)
+                mime = "text/html; charset=utf-8"
+            else:
+                result = service.get_artifact(task_id, kind=kind, scope=scope)
+                path = Path(result["path"])
+                mime = result["mime"]
+            resolved = path.resolve()
+            roots = [config.scope_dir(config.STORAGE, scope).resolve(),
+                     config.scope_dir(config.TASKS_DIR, scope).resolve()]
+            if not any(resolved == root or root in resolved.parents for root in roots):
+                raise service.ToolError("PATH_NOT_ALLOWED", "路径越界", False)
+            if not resolved.is_file():
+                raise service.ToolError("ARTIFACT_NOT_FOUND", "产物不存在", False)
+            return Response(resolved.read_bytes(), media_type=mime)
+        except service.ToolError as exc:
+            return JSONResponse({"ok": False, "error": exc.code}, status_code=404)
+        except Exception:
+            return JSONResponse({"ok": False, "error": "INTERNAL_ERROR"}, status_code=500)
+
+
+_register_http_routes()
+
+
+def main(argv=None):
+    """Run the MCP server.
+
+    Default is stdio (local Docker / desktop clients). Use ``--transport
+    streamable-http --host 0.0.0.0 --port 8000`` or PPTVS_TRANSPORT env to
+    serve over HTTP for a K8s Ingress. Both modes expose the same tools.
+    """
+    parser = argparse.ArgumentParser(description="pptquiz MCP server")
+    parser.add_argument("--transport", default=None,
+                        choices=["stdio", "streamable-http"],
+                        help="stdio (default, local) or streamable-http (cloud)")
+    parser.add_argument("--host", default=None, help="HTTP bind host (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=None, help="HTTP port (default 8000)")
+    parser.add_argument("--path", default=None, help="HTTP MCP path (default /mcp)")
+    args = parser.parse_args(argv)
+
+    transport = args.transport or config.transport()
+    host = args.host or config.http_host()
+    port = args.port if args.port is not None else config.http_port()
+    path = args.path or config.http_path()
+
     service.ensure_worker()
-    mcp.run(transport="stdio")
+    if transport == "streamable-http":
+        _configure_http(transport, host, port, path)
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run(transport="stdio")
 
 
 @mcp.tool()
 @envelope
-def usage_guide(scope: Optional[str] = None) -> dict[str, Any]:
-    """第一步调用：返回可调要求与 MCP 固定能力的勾选表、默认值和推荐流程。"""
-    return usage.guide(scope=scope)
+def usage_guide(scope: Optional[str] = None, language: str = "zh") -> dict[str, Any]:
+    """第一步调用：返回勾选表（每项可勾 default/系统选项/others 自填）与固定能力。
+
+    language='zh'（默认）中文；'en' 全英文；'both' 同时返回 locales.zh 与
+    locales.en，供 widget 内嵌后在前端即时切换语言，无需再次调用工具。
+    """
+    if str(language or "").strip().lower() in ("both", "bilingual", "all"):
+        return usage.guide_bundle(scope=scope)
+    return usage.guide(scope=scope, language=language)
+
+
+@mcp.tool()
+@envelope
+def checklist_widget_html(scope: Optional[str] = None) -> dict[str, Any]:
+    """生成完整勾选表 widget HTML（内嵌中英两份文案，前端即时切换语言）。
+
+    把返回的 data.html 原样传给 show_widget，不要自己重写 JS 或改用纯文本渲染；
+    每行的 checkbox、choices 单选与 fixed 禁用框都已在 HTML 中实现。
+    """
+    return {"html": widget.checklist_html(scope=scope),
+            "scope": scope or config.DEFAULT_SCOPE}
 
 
 @mcp.prompt()
-def ppt_quiz_workflow() -> str:
-    """标准使用 prompt：可调项勾选表、MCP 固定项与执行顺序，供宿主直接取用。"""
-    return usage.prompt_text()
+def ppt_quiz_workflow(language: str = "zh") -> str:
+    """标准使用 prompt：可调项勾选表、MCP 固定项与执行顺序，供宿主直接取用。
+
+    language='en' 时整段 prompt 为英文。
+    """
+    return usage.prompt_text(language=language)
 
 
 @mcp.resource("pptquiz://usage")
 def usage_manifest() -> str:
-    """机器可读能力清单：可调项、固定项、当前默认值与推荐流程。"""
-    return usage.resource_json()
+    """机器可读能力清单（中文）：可调项、固定项、默认值与推荐流程。"""
+    return usage.resource_json(language="zh")
+
+
+@mcp.resource("pptquiz://usage/en")
+def usage_manifest_en() -> str:
+    """机器可读能力清单（English）：same manifest rendered in English."""
+    return usage.resource_json(language="en")
 
 
 @mcp.tool()
@@ -169,8 +321,9 @@ def start_generation(
     upload_id: Optional[str] = None,
     focus: str = "",
     analysis_model: str = "",
+    language: str = "zh",
 ) -> dict[str, Any]:
-    """提交生成任务并返回 task_id。analysis_source='agent' 时严格校验 agent 产物；MCP 只做确定性生产。"""
+    """提交生成任务并返回 task_id。language='en' 时口播稿、TTS 语音、考题与 HTML 全为英文。"""
     return service.start_generation(
         stories=stories,
         analysis=analysis,
@@ -189,6 +342,7 @@ def start_generation(
         upload_id=upload_id,
         focus=focus,
         analysis_model=analysis_model,
+        language=language,
     )
 
 

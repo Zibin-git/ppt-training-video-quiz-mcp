@@ -26,6 +26,11 @@ DATA = config.STORAGE
 FFMPEG = config.ffmpeg_path()
 VOICE = config.VOICE
 SENT_SPLIT = re.compile(r"(?<=[。！？!?；;])")
+EN_SENT_SPLIT = re.compile(r"(?<=[.!?;])")
+
+
+def sentence_splitter(language="zh"):
+    return EN_SENT_SPLIT if str(language or "").lower().startswith("en") else SENT_SPLIT
 
 
 def log(msg):
@@ -36,8 +41,8 @@ def get_key():
     return config.get_key()
 
 
-def split_sentences(script, terms_text=""):
-    parts = [s.strip() for s in SENT_SPLIT.split(script) if s.strip()]
+def split_sentences(script, terms_text="", language="zh"):
+    parts = [s.strip() for s in sentence_splitter(language).split(script) if s.strip()]
     # Edge TTS returns NoAudioReceived for punctuation-only fragments.
     parts = [p for p in parts if re.search(r"[\w\u4e00-\u9fff]", p)]
     if not parts:
@@ -80,12 +85,13 @@ def gen_image(term, dest, size):
     return False
 
 
-async def tts_sentence(text, mp3_path, rate="+0%"):
+async def tts_sentence(text, mp3_path, rate="+0%", voice=None):
     import edge_tts
     last = ""
+    chosen = voice or VOICE
     for attempt in range(4):
         try:
-            comm = edge_tts.Communicate(text, VOICE, rate=rate)
+            comm = edge_tts.Communicate(text, chosen, rate=rate)
             await comm.save(str(mp3_path))
             d = probe_duration(mp3_path)
             if d > 0:
@@ -137,11 +143,14 @@ def main():
     ap.add_argument("--out", required=True, help="story mp4 path")
     ap.add_argument("--size", default="1440x720")
     ap.add_argument("--ffmpeg", default="", help="path to ffmpeg executable")
+    ap.add_argument("--language", default="zh", help="narration language: zh or en")
+    ap.add_argument("--voice", default="", help="edge-tts voice name override")
     args = ap.parse_args()
 
     global FFMPEG
     if args.ffmpeg:
         FFMPEG = Path(args.ffmpeg).expanduser().resolve()
+    voice = args.voice or config.voice_for(args.language)
     if not FFMPEG.exists():
         raise RuntimeError("FFmpeg not found: " + str(FFMPEG))
     # Each story gets its own work directory. Without this, story N would
@@ -162,8 +171,9 @@ def main():
             "or PPTVS_LLM_API_KEY / PPTVS_IMAGE_API_KEY and provider URLs)."
         )
 
-    sents = split_sentences(args.script, args.terms)
-    log("story %s sentences=%d" % (args.story_index, len(sents)))
+    sents = split_sentences(args.script, args.terms, language=args.language)
+    log("story %s sentences=%d lang=%s voice=%s" % (
+        args.story_index, len(sents), args.language, voice))
 
     # 1) per-sentence TTS -> exact durations, one sentence at a time
     durations, srt_entries, audio_files = [], [], []
@@ -176,7 +186,7 @@ def main():
                     and hint.read_text(encoding="utf-8") == s["text"])
         d = probe_duration(mp3) if cache_ok else 0.0
         if d <= 0:
-            d = asyncio.run(tts_sentence(s["text"], mp3))
+            d = asyncio.run(tts_sentence(s["text"], mp3, voice=voice))
             hint.write_text(s["text"], encoding="utf-8")
         if d <= 0:
             raise RuntimeError("tts produced empty audio for sentence %d" % (i + 1))

@@ -98,8 +98,80 @@ def scope_of_meta(meta) -> str:
         return DEFAULT_SCOPE
 
 
+# ---------------------------------------------------------------------------
+# Transport: stdio (local Docker / desktop) vs streamable-http (K8s cloud)
+# ---------------------------------------------------------------------------
+# Default stays "stdio" so existing WorkBuddy / Docker / plugin configs behave
+# exactly as before. Only an explicit env var or CLI flag switches to HTTP.
+def transport() -> str:
+    value = os.environ.get("PPTVS_TRANSPORT", "stdio").strip().lower()
+    return value if value in ("stdio", "streamable-http") else "stdio"
+
+
+def is_http() -> bool:
+    return transport() == "streamable-http"
+
+
+def http_host() -> str:
+    return (os.environ.get("PPTVS_HTTP_HOST", "0.0.0.0").strip() or "0.0.0.0")
+
+
+def http_port() -> int:
+    return max(1, min(65535, env_int("PPTVS_HTTP_PORT", 8000)))
+
+
+def http_path() -> str:
+    value = (os.environ.get("PPTVS_HTTP_PATH", "/mcp").strip() or "/mcp")
+    return value if value.startswith("/") else ("/" + value)
+
+
+def public_url() -> str:
+    """Stable external URL advertised to clients (no trailing slash)."""
+    return (os.environ.get("PPTVS_PUBLIC_URL", "").strip().rstrip("/"))
+
+
+def artifact_url(task_id: str, kind: str, scope=None) -> str:
+    """Browser URL for an artifact/progress file in cloud mode.
+
+    Empty in local modes: the agent uses host_path there. Only built when a
+    stable public URL is configured, so stdio behavior is untouched.
+    """
+    base = public_url()
+    if not base:
+        return ""
+    from urllib.parse import quote
+    params = ""
+    if scope:
+        params = "?scope=" + quote(normalize_scope(scope))
+    return "%s/files/%s/%s%s" % (base, quote(str(task_id)), quote(str(kind)), params)
+
+
+def http_allowed_hosts() -> list[str]:
+    """Extra Host values allowed through FastMCP DNS-rebinding protection.
+
+    K8s Ingress routes by hostname, so the public domain must be allowlisted
+    or every MCP handshake is rejected with HTTP 421. Semicolon/comma
+    separated; entries may contain a wildcard port, e.g. ``mcp.example.com:*``.
+    """
+    raw = os.environ.get("PPTVS_HTTP_ALLOWED_HOSTS", "").strip()
+    return [p.strip() for p in re.split(r"[;,]", raw) if p.strip()]
+
+
 EDITION = "mcp-training-quiz"
 VOICE = os.environ.get("PPTVS_VOICE", "zh-CN-XiaoxiaoNeural")
+
+
+def voice_for(language: str = "zh") -> str:
+    """TTS voice for the requested content language.
+
+    PPTVS_VOICE always wins when explicitly set, so deployments can pin a
+    preferred voice; otherwise Chinese narration uses Xiaoxiao and English
+    uses a natural en-US voice.
+    """
+    explicit = os.environ.get("PPTVS_VOICE", "").strip()
+    if explicit:
+        return explicit
+    return "en-US-JennyNeural" if str(language or "").lower().startswith("en") else "zh-CN-XiaoxiaoNeural"
 
 
 def _default_subtitle_font():
@@ -305,14 +377,39 @@ def host_to_container(path) -> str:
 
 def describe_paths(scope=None) -> dict:
     """Return the path mapping so an agent can decide how to pass files."""
-    return {
+    http_mode = is_http()
+    if http_mode:
+        mode = "cloud-http"
+        hint = (
+            "云端模式：本机文件客户端拿不到容器路径，用 parse_ppt_base64 上传 PPT；"
+            "取产物用 get_artifact(as_base64=True) 拿 zip/html/quiz，或用返回的 url 下载。"
+            "进度进度页用 progress_html 返回的 url 打开。"
+            "同一会话的所有工具必须传同一个 scope。"
+        )
+    elif HOST_SHARE or HOST_STORAGE:
+        mode = "docker"
+        hint = (
+            "Docker 模式：先把宿主 PPT 放到 host_share 目录，再传 "
+            "container_ppt/文件名；产物用 get_artifact 的 host_path 在宿主打开。"
+            "同一会话的所有工具必须传同一个 scope。"
+        )
+    else:
+        mode = "native"
+        hint = (
+            "原生模式：直接传宿主绝对路径；产物路径已在宿主，可直接打开。"
+            "同一会话的所有工具必须传同一个 scope。"
+        )
+
+    result = {
         "scope": normalize_scope(scope),
         "default_scope": DEFAULT_SCOPE,
         "tier": llm_tier(),
         "global_parallel": global_parallel(),
         "tenant_parallel": tenant_parallel(),
         "min_call_interval": min_call_interval(),
-        "mode": "docker" if HOST_SHARE or HOST_STORAGE else "native",
+        "transport": transport(),
+        "public_url": public_url(),
+        "mode": mode,
         "host_share": HOST_SHARE,
         "host_storage": HOST_STORAGE,
         "host_tasks": HOST_TASKS,
@@ -320,12 +417,12 @@ def describe_paths(scope=None) -> dict:
         "container_storage": CONTAINER_STORAGE,
         "container_tasks": CONTAINER_TASKS,
         "allowed_roots": [str(r) for r in allowed_path_roots(scope)],
-        "hint": (
-            "Docker 模式：先把宿主 PPT 放到 host_share 目录，再传 "
-            "container_ppt/文件名；产物用 get_artifact 的 host_path 在宿主打开。"
-            "同一会话的所有工具必须传同一个 scope。"
-            if HOST_SHARE or HOST_STORAGE else
-            "原生模式：直接传宿主绝对路径；产物路径已在宿主，可直接打开。"
-            "同一会话的所有工具必须传同一个 scope。"
-        ),
+        "hint": hint,
     }
+    if http_mode:
+        result.update({
+            "http_host": http_host(),
+            "http_port": http_port(),
+            "http_path": http_path(),
+        })
+    return result

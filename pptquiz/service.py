@@ -218,6 +218,8 @@ def health(scope=None) -> dict:
         "global_parallel": config.global_parallel(),
         "tenant_parallel": config.tenant_parallel(),
         "min_call_interval": config.min_call_interval(),
+        "transport": config.transport(),
+        "public_url": config.public_url(),
         "scheduler": scheduler.status(),
         "edition": config.EDITION,
         "key_present": llm.credentials_ready(),
@@ -487,6 +489,7 @@ def start_generation(
     upload_id: Optional[str] = None,
     focus: str = "",
     analysis_model: str = "",
+    language: str = "zh",
 ) -> dict:
     """Queue a generation task and return {"task_id": id, "idempotent": bool}.
 
@@ -565,6 +568,7 @@ def start_generation(
             "id": task_id,
             "scope": wanted,
             "title": str(title or "PPT 视频演讲").strip()[:80] or "PPT 视频演讲",
+            "language": "en" if str(language or "").lower().startswith("en") else "zh",
             "aspect": aspect,
             "slide_count": max(0, int(slide_count or 0)),
             "analysis": stored_analysis,
@@ -625,6 +629,7 @@ def _run_task(task_id: str, scope=None):
     task_dir.mkdir(parents=True, exist_ok=True)
     stories = meta.get("stories") or []
     analysis = meta.get("analysis") or {}
+    language = meta.get("language", "zh")
     aspect = meta.get("aspect", "16:9")
     size = {"16:9": "1440x720", "9:16": "720x1280", "1:1": "1024x1024"}.get(aspect, "1440x720")
     key = config.get_key()
@@ -640,7 +645,8 @@ def _run_task(task_id: str, scope=None):
             _log("故事 %d/%d [%s] 生成脚本" % (
                 index, len(stories), story.get("title", "")))
             script_data = story_engine.write_story_script(
-                story, analysis, point_text_for(analysis, story.get("point_ids"))
+                story, analysis, point_text_for(analysis, story.get("point_ids")),
+                language=language,
             )
             story.update(script_data)
             save_meta(meta)
@@ -658,6 +664,8 @@ def _run_task(task_id: str, scope=None):
                 "--size", size,
                 "--out", str(out),
                 "--ffmpeg", str(config.ffmpeg_path()),
+                "--language", language,
+                "--voice", config.voice_for(language),
             ]
             with log_path(task_id, wanted).open("a", encoding="utf-8") as handle:
                 handle.write("----- scene engine story %d -----\n" % index)
@@ -690,6 +698,7 @@ def _run_task(task_id: str, scope=None):
                 quiz_cfg.get("count", config.QUIZ_COUNT),
                 quiz_cfg.get("type", config.QUIZ_TYPE),
                 meta.get("slide_count", 0),
+                language=language,
             )
             meta["quiz_result"] = quiz
             save_meta(meta)
@@ -895,6 +904,7 @@ def get_artifact(task_id: str, kind: str = "zip", as_base64: bool = False,
         "kind": kind,
         "path": str(path),
         "host_path": config.container_to_host(path),
+        "url": config.artifact_url(task_id, kind, wanted),
         "size": path.stat().st_size,
         "mime": mime,
     }

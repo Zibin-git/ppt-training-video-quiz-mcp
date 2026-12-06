@@ -9,6 +9,7 @@ from pptquiz.mcp_server import mcp, start_generation
 
 EXPECTED_TOOLS = {
     "usage_guide",
+    "checklist_widget_html",
     "progress_html",
     "health",
     "describe_paths",
