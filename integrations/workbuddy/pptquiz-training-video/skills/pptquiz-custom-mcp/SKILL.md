@@ -12,7 +12,12 @@ Make the bundled `pptquiz` connector declarative: mentioning it shows the parame
 
 ## Dependency
 
-This skill depends on the `pptquiz` connector in this plugin. If a tool returns an authorization or connection error, stop retrying and tell the user to connect/authorize the connector in WorkBuddy. Never ask for the API key in chat.
+Two MCP connectors are configured in WorkBuddy:
+
+- `pptquiz` — Docker stdio connector (local desktop mode). Tool prefix `mcp__pptquiz__`.
+- `pptquiz-k3s` — streamable-http connector to the deployed k3s/k8s MCP service (URL configured per environment in WorkBuddy). Tool prefix `mcp__pptquiz-k3s__`.
+
+Use `pptquiz-k3s` when the user asks for k3s / Kubernetes / cloud-http / the k3s MCP, and keep `pptquiz` for the original Docker workflow. For all other turns, `pptquiz` remains the default. If a tool returns an authorization or connection error, stop retrying and tell the user to connect/authorize that connector in WorkBuddy. Never ask for the API key in chat.
 
 ## Trigger
 
@@ -23,7 +28,7 @@ Trigger on any of the following:
 
 ## Immediate action on trigger
 
-1. Load tool schemas with `ToolSearch` using `tool_names` for `mcp__pptquiz__checklist_widget_html`, `mcp__pptquiz__usage_guide`, `mcp__pptquiz__health`, `mcp__pptquiz__describe_paths`, `mcp__pptquiz__parse_ppt_from_path`, `mcp__pptquiz__parse_ppt_base64`, `mcp__pptquiz__validate_analysis`, `mcp__pptquiz__start_generation`, `mcp__pptquiz__wait_for_task`, `mcp__pptquiz__get_artifact`, `mcp__pptquiz__get_task_status`, `mcp__pptquiz__progress_html`, then invoke them through `DeferExecuteTool`.
+1. Choose the connector prefix: `mcp__pptquiz__` for Docker (default) or `mcp__pptquiz-k3s__` when the user asks for k3s / Kubernetes / cloud-http. Load tool schemas with `ToolSearch` using `tool_names` for `<prefix>checklist_widget_html`, `<prefix>usage_guide`, `<prefix>health`, `<prefix>describe_paths`, `<prefix>parse_ppt_from_path`, `<prefix>parse_ppt_base64`, `<prefix>validate_analysis`, `<prefix>start_generation`, `<prefix>wait_for_task`, `<prefix>get_artifact`, `<prefix>get_task_status`, `<prefix>progress_html`, then invoke them through `DeferExecuteTool`. Stick to the same connector and the same `scope` for the whole run.
 2. Call `checklist_widget_html(scope)` first and pass the returned `data.html` **verbatim** to `show_widget` as `widget_code`:
    - Load `widget_guidelines` with module `interactive` before the first `show_widget`.
    - **Do NOT write or rewrite the widget HTML/JS yourself.** The server-rendered fragment already embeds both locales, two explicit language-switch buttons (`中文` / `English`) at the top, one checkbox per adjustable row, radio choices + `others` input, disabled fixed checkboxes, and a confirm button. Copy `data.html` exactly; a hand-written widget is the known cause of "ticking English does not switch".
