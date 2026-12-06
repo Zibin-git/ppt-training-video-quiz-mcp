@@ -10,6 +10,7 @@ tasks/
 storage/
 .docker-storage/
 .local-tools/
+.tools/
 tools/ffmpeg/
 *.log
 .DS_Store
